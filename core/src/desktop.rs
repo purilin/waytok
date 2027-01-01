@@ -459,6 +459,9 @@ pub fn perform(
                 .env("WAYTOK_Y", hit.y.to_string());
             run(c, stop)
         }
+        Action::IfDetected { .. } | Action::WaitUntil { .. } | Action::Repeat { .. } => {
+            bail!("流程控制动作需由任务执行器处理")
+        }
     }
 }
 /// Save one frame without replacing an existing file.
@@ -528,6 +531,7 @@ mod tests {
             x: 0,
             y: 3,
             score: 1.,
+            bbox: None,
         };
         assert!(target(hit, -1, 0, (4, 4)).is_err());
         assert!(target(hit, 0, 1, (4, 4)).is_err());

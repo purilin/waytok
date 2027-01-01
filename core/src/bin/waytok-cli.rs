@@ -100,14 +100,25 @@ fn cli() -> Result<ExitCode> {
                 t.display = display.to_string();
             }
             if *cmd == "check" {
-                let detector = Detector::new(&t.trigger)?;
+                let trigger = t.first_trigger().unwrap_or(&t.trigger);
+                let detector = Detector::new(trigger)?;
                 let frame = desktop::capture(&t.display)?;
-                let hit = detector.find(&frame)?;
+                let report = detector.detect(&frame)?;
                 println!(
                     "{}",
-                    serde_json::json!({"display":t.display,"width":frame.width(),"height":frame.height(),"hit":hit})
+                    serde_json::json!({
+                        "display": t.display,
+                        "width": frame.width(),
+                        "height": frame.height(),
+                        "hit": report.hit,
+                        "best": report.best,
+                        "hits": report.hits,
+                        "region": report.region,
+                        "elapsed_ms": report.elapsed_ms,
+                        "note": report.note,
+                    })
                 );
-                if hit.is_none() {
+                if report.hit.is_none() {
                     return Ok(ExitCode::from(2));
                 }
             } else {

@@ -55,3 +55,34 @@
 ### 尚待覆盖的环境
 
 多物理屏幕的非矩形排列、分数缩放和不同合成器仍需实机验证。ONNX 单次推理无法即时打断。模板匹配针对小图块，过大的低对比度模板会增加检测延迟。用户需自行提供适配的模型。
+
+## 2027-01-01 · MD3 动态 UI、预览视图、多尺度检测与步骤块工作流
+
+### 问题定位与设计决策
+
+- **实机日志与分数缩放排障**：排查本机运行环境发现，用户桌面为 Umbriel 1.1.0（`DP-3` 物理 `2560×1440`，分数缩放 `1.6×`，逻辑 `1600×900`），且运行 XWayland 游戏/应用（VRChat，`direct scanout`）。原有模板匹配要求 1:1 尺寸且 100% 像素满足逐通道容差，既不支持超画幅原图/分数缩放比例，也对半透明叠加、抗锯齿或透明边距零容错，导致即使将容差拉满至 80 仍无法命中原图。
+- **检测引擎重构（`core/src/vision.rs`、`core/src/model.rs`）**：
+  - 为 `Color`、`Template`、`Yolo` 增加可选检测区域 `region: Option<Region>`（ROI 越界自动裁剪并还原全屏坐标）；`Hit` 增加可选 `bbox: Option<Region>`；新增 `DetectReport`（含 `hit`、未达阈值时的最高候选 `best`、全部候选 `hits`、耗时 `elapsed_ms` 与可读诊断 `note`）。
+  - `Trigger::Template` 新增 `threshold`（默认 `85`，范围 `1..=100`）和 `mode`（`auto` 智能多尺度 / `fast` 快速 1:1 / `exact` 精确容差），旧版 `tasks.json` 通过 `#[serde(default)]` 无缝兼容。
+  - 模板加载改用 RGBA 透明掩码（`alpha >= 128`），结合容差死区颜色相似度与亮度 ZNCC（低方差纯色块自动回退至颜色相似度，无 NaN），并引入多级金字塔粗到精搜索；`auto` 模式内置常见缩放比（显式包含 `0.625 = 1/1.6` 与 `1.6`）并在模板大于搜索画面时自动补充自适应缩放比及 ±5% 精细复检。
+  - 新增 `extract_palette` 从画面中提取主色调，供前端动态取色使用。
+- **统一步骤块执行引擎（`core/src/model.rs`、`core/src/runner.rs`、`core/src/bin/waytok-cli.rs`）**：
+  - `Trigger` 新增默认变体 `Always`；`Action` 新增嵌套流程块 `IfDetected`（条件触发块，支持 `edge`、`then`/`otherwise`）、`WaitUntil`（等待触发块，支持 `timeout`/`interval`、`then`/`on_timeout` 兼容 `onTimeout`）与 `Repeat`（循环步骤块，递归深度上限 8 层）。
+  - `Runner::execute` 启动时一次性递归预编译所有嵌套触发器的 `Detector`，按需复用单周期截帧并在键鼠/等待/命令动作后失效帧缓存，支持按步骤路径维护 `edge` 状态；`waytok-cli check` 自动选取顶层或首个嵌套触发器。
+- **Tauri 预览与无损裁切扩展（`src-tauri/src/main.rs`）**：
+  - 增加 `FrameCache` 状态；`inspect` 兼容原有参数并扩展 `reuse_frame`（基于缓存帧即时复检，避免调整参数时反复截屏遮挡）与 `image_path`（加载本地图片直接试检测）；新增 `crop_cached_frame` 从原始 `RgbImage` 无损裁切保存模板（保留 `save_template` 兼容）。
+- **MD3 动态取色、高级动效与预览视图（`src/`）**：
+  - 新增 `src/theme.js`（纯 JS OKLCH MD3 调色板引擎，无新增 npm 依赖），支持 6 组预设种子、自定义种子、明暗/跟随系统切换及从预览画面自动提取动态配色。
+  - 重写 `src/style.css`，引入 MD3 Emphasized/Spring 缓动、圆角形变、列表 FLIP 重排、扫描光束、命中框锁定与雷达脉冲动画，并遵循 `prefers-reduced-motion`。
+  - 新增 `src/PreviewView.vue`（实时截帧/本地图片测试/自动刷新/ROI 框选/模板裁切/选点取色/命中框与最佳候选诊断叠加/缓存帧即时复检）、`src/StepList.vue`（递归步骤块编辑器）与 `src/TriggerFields.vue`，升级 `src/App.vue`（编辑/预览/分屏三视图切换与旧任务一键转步骤块），移除旧的 `Condition.vue` 与 `Actions.vue`。
+
+### 本轮验证记录
+
+- `cargo fmt --check` 与 `cargo clippy --locked --all-targets -- -D warnings`（`core` 与 `src-tauri` 均零警告）。
+- `cargo test --locked --manifest-path core/Cargo.toml`：23 项核心单测 + 2 项 CLI 集成测试全过（覆盖原图自检、2×/1.6×/1.5×/0.67× 多尺度、RGBA 透明掩码、半透明噪声、纯色模板、ROI 过滤与坐标还原、旧版 JSON 兼容、嵌套流程块校验与执行）。
+- `cargo test --locked --manifest-path core/Cargo.toml --test onnx -- --ignored`：合成 ONNX 测试通过。
+- `cargo test --locked --manifest-path src-tauri/Cargo.toml`：通过。
+- `node --test src/tasks.test.js`：10 项测试全过（坐标/裁切/ROI、步骤树规范化与迁移、OKLCH WCAG AA+ 对比度与调色板提取）。
+- `npm run build` 与无头 Chrome 冒烟测试 `node .github/ui-smoke.mjs`（更新覆盖模板裁切、ROI 框选与缓存帧复检、步骤块保存、运行时快照隔离、预览命中与越界偏移、动态配色切换及关窗确认）：全部通过。
+- 只读运行 `waytok-cli list` 验证用户现有 `~/.config/io.github.purilin.waytok/tasks.json` 解析无误；修复切换目标会话时预览帧缓存未清空的问题。
+- 本地执行 `nix build --no-link` 完整构建 Tauri 2 + `waytok-cli` Release 产物通过，未新增任何 Cargo 或 npm 外部依赖，保持 `Cargo.lock`、`package-lock.json` 与 Nix 构建锁定兼容。

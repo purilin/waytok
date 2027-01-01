@@ -13,6 +13,7 @@ fn runs_synthetic_onnx() {
         class: None,
         confidence: 60,
         size: 160,
+        region: None,
     });
     std::fs::remove_file(path).unwrap();
     let hit = model
