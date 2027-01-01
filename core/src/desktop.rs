@@ -83,7 +83,13 @@ fn connect(socket: &fs::File) -> Result<Connection> {
 pub(crate) struct SessionGuard {
     socket: PathBuf,
     original: fs::File,
-    _lock: fs::File,
+    lock: fs::File,
+}
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        // A concurrent fork may briefly hold a copy until exec closes it.
+        let _ = self.lock.unlock();
+    }
 }
 impl SessionGuard {
     pub fn acquire(display: &str) -> Result<Self> {
@@ -105,7 +111,7 @@ impl SessionGuard {
         Ok(Self {
             socket,
             original,
-            _lock: lock,
+            lock,
         })
     }
     pub fn verify(&self) -> Result<()> {
@@ -490,6 +496,7 @@ mod tests {
         fs::remove_file(&path).unwrap();
         let _second = UnixListener::bind(&path).unwrap();
         assert!(guard.verify().is_err());
+        let _inherited = guard.lock.try_clone().unwrap();
         drop(guard);
         SessionGuard::at(&dir, "wayland-1")
             .unwrap()
