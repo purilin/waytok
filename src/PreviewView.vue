@@ -27,6 +27,7 @@ import {
   cropBox,
   clampRegion,
 } from './tasks'
+import { useSlidingIndicator } from './motion'
 
 const props = defineProps({
   task: { type: Object, required: true },
@@ -84,6 +85,40 @@ const canRoi = computed(() =>
 )
 const canCrop = computed(() => activeTrigger.value?.kind === 'template')
 const canPick = computed(() => ['point', 'color'].includes(activeTrigger.value?.kind))
+
+const previewTabsRef = ref(null)
+const {
+  indicatorStyle: previewTabsStyle,
+  sync: syncPreviewTabs,
+} = useSlidingIndicator(previewTabsRef, 'button.active', 'x')
+
+const quickModeRef = ref(null)
+const {
+  indicatorStyle: quickModeStyle,
+  sync: syncQuickMode,
+} = useSlidingIndicator(quickModeRef, 'button.active', 'x')
+
+watch(
+  [mode, canRoi, canCrop, canPick],
+  () => {
+    nextTick(() => syncPreviewTabs())
+  },
+  { flush: 'post' },
+)
+
+watch(
+  [() => activeTrigger.value?.kind, () => activeTrigger.value?.mode],
+  () => {
+    nextTick(() => syncQuickMode())
+  },
+  { flush: 'post' },
+)
+
+function sliderPct(val, min, max) {
+  const n = Number(val ?? min)
+  const pct = Math.max(0, Math.min(100, Math.round(((n - min) / (max - min)) * 100)))
+  return `${pct}%`
+}
 
 watch(
   () => props.initialMode,
@@ -588,8 +623,15 @@ defineExpose({
     <!-- Left / Main Interactive Canvas Stage -->
     <div class="preview-stage">
       <div class="preview-toolbar">
-        <div class="view-tabs preview-mode-tabs" role="group" aria-label="画布工具">
+        <div
+          ref="previewTabsRef"
+          class="view-tabs preview-mode-tabs has-indicator"
+          role="group"
+          aria-label="画布工具"
+        >
+          <span class="md-seg-indicator" :style="previewTabsStyle" aria-hidden="true" />
           <button
+            v-ripple
             type="button"
             :class="{ active: mode === 'detect' }"
             :disabled="detecting"
@@ -598,6 +640,7 @@ defineExpose({
             <ScanSearch />查看与检测
           </button>
           <button
+            v-ripple
             type="button"
             :class="{ active: mode === 'roi' }"
             :disabled="detecting || !canRoi"
@@ -606,6 +649,7 @@ defineExpose({
             <Focus />框选检测区域
           </button>
           <button
+            v-ripple
             type="button"
             :class="{ active: mode === 'crop' }"
             :disabled="detecting || !canCrop"
@@ -614,6 +658,7 @@ defineExpose({
             <Crop />框选模板
           </button>
           <button
+            v-ripple
             type="button"
             :class="{ active: mode === 'pick' }"
             :disabled="detecting || !canPick"
@@ -626,6 +671,7 @@ defineExpose({
         <div class="spacer"></div>
 
         <button
+          v-ripple
           type="button"
           class="primary"
           :disabled="detecting || !display"
@@ -635,6 +681,7 @@ defineExpose({
         </button>
 
         <button
+          v-ripple
           type="button"
           class="delay-chip-btn"
           :class="waitForSwitch ? 'tonal' : 'outline'"
@@ -647,6 +694,7 @@ defineExpose({
         </button>
 
         <button
+          v-ripple
           type="button"
           class="tonal-secondary"
           :disabled="detecting"
@@ -655,6 +703,7 @@ defineExpose({
           <ImagePlus />打开本地图片
         </button>
         <button
+          v-ripple
           type="button"
           class="outline"
           :disabled="detecting || !frame || !activeTrigger"
@@ -663,6 +712,7 @@ defineExpose({
           <ScanSearch />检测当前画面
         </button>
         <button
+          v-ripple
           type="button"
           :class="autoRefresh ? 'tonal' : 'outline'"
           :disabled="!display || running"
@@ -673,6 +723,7 @@ defineExpose({
         </button>
         <button
           v-if="running"
+          v-ripple
           type="button"
           class="danger"
           :title="'停止「' + runningName + '」'"
@@ -682,135 +733,145 @@ defineExpose({
         </button>
       </div>
 
-      <div v-if="countdown" class="countdown-banner" role="status">
-        <Timer class="mini-icon" />{{ countdown }} 秒后截取画面，请立即切换到目标窗口…
-      </div>
+      <Transition name="md-panel-fade">
+        <div v-if="countdown" class="countdown-banner" role="status">
+          <Timer class="mini-icon" />{{ countdown }} 秒后截取画面，请立即切换到目标窗口…
+        </div>
+      </Transition>
 
       <div class="preview-canvas-wrap">
-        <div v-if="!frame" class="preview-empty">
-          <ScanSearch />
-          <strong>实时检测与画布标定</strong>
-          <small>截取当前 Wayland 会话画面，或打开本地原始图片测试模板与区域匹配。</small>
-          <div class="line wrap" style="justify-content: center; margin-top: 6px;">
-            <button
-              type="button"
-              class="primary"
-              :disabled="detecting || !display"
-              @click="captureLive"
-            >
-              <Camera />截取当前会话画面
-            </button>
-            <button
-              type="button"
-              class="tonal"
-              :disabled="detecting"
-              @click="openLocalImage"
-            >
-              <ImagePlus />打开本地图片测试
-            </button>
-          </div>
-        </div>
-
-        <div
-          v-else
-          class="shot-stage"
-          :class="{
-            dragging: mode === 'roi' || mode === 'crop',
-            pick: mode === 'pick',
-          }"
-        >
-          <img
-            ref="photo"
-            :src="frame.url"
-            alt="预览画面"
-            draggable="false"
-            :class="{ pick: mode === 'pick' || mode === 'roi' || mode === 'crop' }"
-            @click="onImageClick"
-            @pointerdown="onPointerDown"
-            @pointermove="onPointerMove"
-            @pointerup="onPointerUp"
-            @pointercancel="onPointerCancel"
-            @lostpointercapture="onPointerCancel"
-            @pointerleave="onPointerLeave"
-          />
-
-          <!-- Scanning Beam -->
-          <div v-if="detecting" class="scan-overlay"></div>
-
-          <!-- Active Search ROI Overlay -->
-          <div
-            v-if="activeRoiDisplay && mode !== 'crop'"
-            class="roi-box"
-            :style="boxStyle(activeRoiDisplay)"
-          >
-            <span class="roi-tag">
-              检测区域 {{ activeRoiDisplay.width }}×{{ activeRoiDisplay.height }}
-            </span>
-          </div>
-
-          <!-- Template Crop Box -->
-          <div
-            v-if="mode === 'crop' && draftBox"
-            class="crop-box"
-            :style="boxStyle(draftBox)"
-          ></div>
-
-          <!-- Secondary Multi-Hits (YOLO etc.) -->
-          <div
-            v-for="(h, idx) in secondaryHits"
-            :key="'sec-' + idx"
-            class="hit-bbox-secondary"
-            :style="boxStyle(h.bbox)"
-          ></div>
-
-          <!-- Winning Hit Bounding Box -->
-          <div
-            v-if="frame.hit?.bbox && mode !== 'crop'"
-            class="hit-bbox"
-            :style="boxStyle(frame.hit.bbox)"
-          >
-            <span class="hit-bbox-label">
-              命中 · {{ Math.round((frame.hit.score ?? 1) * 100) }}%
-            </span>
-          </div>
-
-          <!-- Winning Hit Crosshair -->
-          <div
-            v-if="frame.hit && mode !== 'crop'"
-            class="hit-marker"
-            :style="markerStyle(frame.hit.x, frame.hit.y)"
-          ></div>
-
-          <!-- Best Candidate Diagnostic Box (when not matched) -->
-          <div
-            v-if="!frame.hit && frame.best?.bbox && mode !== 'crop'"
-            class="best-bbox"
-            :style="boxStyle(frame.best.bbox)"
-          >
-            <span class="best-bbox-label">
-              最佳候选 {{ Math.round((frame.best.score ?? 0) * 100) }}%
-            </span>
-          </div>
-
-          <!-- Offset Mouse Target Badges -->
-          <template v-if="mode !== 'crop'">
-            <template v-for="target in frame.targets" :key="target.step">
-              <div
-                v-if="target.position"
-                class="target-marker"
-                :style="markerStyle(target.position[0], target.position[1])"
+        <Transition name="md-fade-only" mode="out-in">
+          <div v-if="!frame" key="empty" class="preview-empty">
+            <ScanSearch />
+            <strong>实时检测与画布标定</strong>
+            <small>截取当前 Wayland 会话画面，或打开本地原始图片测试模板与区域匹配。</small>
+            <div class="line wrap" style="justify-content: center; margin-top: 6px;">
+              <button
+                v-ripple
+                type="button"
+                class="primary"
+                :disabled="detecting || !display"
+                @click="captureLive"
               >
-                {{ target.step }}
-              </div>
+                <Camera />截取当前会话画面
+              </button>
+              <button
+                v-ripple
+                type="button"
+                class="tonal"
+                :disabled="detecting"
+                @click="openLocalImage"
+              >
+                <ImagePlus />打开本地图片测试
+              </button>
+            </div>
+          </div>
+
+          <div
+            v-else
+            key="stage"
+            class="shot-stage"
+            :class="{
+              dragging: mode === 'roi' || mode === 'crop',
+              pick: mode === 'pick',
+            }"
+          >
+            <img
+              ref="photo"
+              :src="frame.url"
+              alt="预览画面"
+              draggable="false"
+              :class="{ pick: mode === 'pick' || mode === 'roi' || mode === 'crop' }"
+              @click="onImageClick"
+              @pointerdown="onPointerDown"
+              @pointermove="onPointerMove"
+              @pointerup="onPointerUp"
+              @pointercancel="onPointerCancel"
+              @lostpointercapture="onPointerCancel"
+              @pointerleave="onPointerLeave"
+            />
+
+            <!-- Scanning Beam -->
+            <div v-if="detecting" class="scan-overlay"></div>
+
+            <!-- Active Search ROI Overlay -->
+            <div
+              v-if="activeRoiDisplay && mode !== 'crop'"
+              class="roi-box"
+              :style="boxStyle(activeRoiDisplay)"
+            >
+              <span class="roi-tag">
+                检测区域 {{ activeRoiDisplay.width }}×{{ activeRoiDisplay.height }}
+              </span>
+            </div>
+
+            <!-- Template Crop Box -->
+            <div
+              v-if="mode === 'crop' && draftBox"
+              class="crop-box"
+              :style="boxStyle(draftBox)"
+            ></div>
+
+            <!-- Secondary Multi-Hits (YOLO etc.) -->
+            <div
+              v-for="(h, idx) in secondaryHits"
+              :key="'sec-' + idx"
+              class="hit-bbox-secondary"
+              :style="boxStyle(h.bbox)"
+            ></div>
+
+            <!-- Winning Hit Bounding Box -->
+            <div
+              v-if="frame.hit?.bbox && mode !== 'crop'"
+              :key="`hit-bbox-${frame.hit.x}-${frame.hit.y}-${frame.hit.bbox.width}`"
+              class="hit-bbox"
+              :style="boxStyle(frame.hit.bbox)"
+            >
+              <span class="hit-bbox-label">
+                命中 · {{ Math.round((frame.hit.score ?? 1) * 100) }}%
+              </span>
+            </div>
+
+            <!-- Winning Hit Crosshair -->
+            <div
+              v-if="frame.hit && mode !== 'crop'"
+              :key="`hit-pt-${frame.hit.x}-${frame.hit.y}`"
+              class="hit-marker"
+              :style="markerStyle(frame.hit.x, frame.hit.y)"
+            ></div>
+
+            <!-- Best Candidate Diagnostic Box (when not matched) -->
+            <div
+              v-if="!frame.hit && frame.best?.bbox && mode !== 'crop'"
+              class="best-bbox"
+              :style="boxStyle(frame.best.bbox)"
+            >
+              <span class="best-bbox-label">
+                最佳候选 {{ Math.round((frame.best.score ?? 0) * 100) }}%
+              </span>
+            </div>
+
+            <!-- Offset Mouse Target Badges -->
+            <template v-if="mode !== 'crop'">
+              <template v-for="(target, targetIdx) in frame.targets" :key="target.step">
+                <div
+                  v-if="target.position"
+                  class="target-marker"
+                  :style="[markerStyle(target.position[0], target.position[1]), { '--marker-i': targetIdx }]"
+                >
+                  {{ target.step }}
+                </div>
+              </template>
             </template>
-          </template>
-        </div>
+          </div>
+        </Transition>
 
         <!-- Floating Crop Save Bar -->
         <Transition name="pop">
           <div v-if="mode === 'crop' && draftBox && !drag" class="crop-floating-bar">
             <span class="mono">选区 {{ draftBox.width }}×{{ draftBox.height }}</span>
             <button
+              v-ripple
               type="button"
               class="primary sm"
               :disabled="detecting"
@@ -819,6 +880,7 @@ defineExpose({
               <Check />保存为模板 ({{ draftBox.width }}×{{ draftBox.height }})
             </button>
             <button
+              v-ripple
               type="button"
               class="outline sm"
               :disabled="detecting"
@@ -943,10 +1005,21 @@ defineExpose({
         </div>
 
         <template v-if="activeTrigger.kind === 'template'">
-          <div class="mode-segment" role="group" aria-label="快速匹配模式">
+          <div
+            ref="quickModeRef"
+            class="mode-segment has-indicator"
+            role="group"
+            aria-label="快速匹配模式"
+          >
+            <span
+              class="md-seg-indicator is-primary"
+              :style="quickModeStyle"
+              aria-hidden="true"
+            />
             <button
               v-for="(label, key) in templateModes"
               :key="key"
+              v-ripple
               type="button"
               :class="{ active: (activeTrigger.mode || 'auto') === key }"
               :disabled="detecting"
@@ -961,6 +1034,8 @@ defineExpose({
               type="range"
               min="50"
               max="100"
+              class="md-slider"
+              :style="{ '--val-pct': sliderPct(activeTrigger.threshold ?? 85, 50, 100) }"
               v-model.number="activeTrigger.threshold"
               :disabled="detecting"
             />
@@ -971,6 +1046,8 @@ defineExpose({
               type="range"
               min="0"
               max="80"
+              class="md-slider is-secondary"
+              :style="{ '--val-pct': sliderPct(activeTrigger.tolerance ?? 12, 0, 80) }"
               v-model.number="activeTrigger.tolerance"
               :disabled="detecting"
             />
@@ -988,6 +1065,8 @@ defineExpose({
               type="range"
               min="0"
               max="80"
+              class="md-slider is-secondary"
+              :style="{ '--val-pct': sliderPct(activeTrigger.tolerance ?? 10, 0, 80) }"
               v-model.number="activeTrigger.tolerance"
               :disabled="detecting"
             />
@@ -1001,6 +1080,8 @@ defineExpose({
               type="range"
               min="1"
               max="100"
+              class="md-slider is-tertiary"
+              :style="{ '--val-pct': sliderPct(activeTrigger.confidence ?? 60, 1, 100) }"
               v-model.number="activeTrigger.confidence"
               :disabled="detecting"
             />
@@ -1031,6 +1112,7 @@ defineExpose({
           <div class="spacer"></div>
           <button
             v-if="activeTrigger.region"
+            v-ripple
             type="button"
             class="outline sm"
             :disabled="detecting"
@@ -1041,6 +1123,7 @@ defineExpose({
         </div>
 
         <button
+          v-ripple
           type="button"
           class="tonal full"
           :disabled="detecting || !frame || !canDetectTrigger(activeTrigger)"
@@ -1060,6 +1143,7 @@ defineExpose({
           <button
             v-for="hex in frame.palette"
             :key="hex"
+            v-ripple.center
             type="button"
             class="palette-dot"
             :style="{ backgroundColor: hex }"
@@ -1068,6 +1152,7 @@ defineExpose({
           ></button>
         </div>
         <button
+          v-ripple
           type="button"
           class="tonal-tertiary sm full"
           @click="applyPalette(frame.palette)"

@@ -169,7 +169,18 @@ pub enum Button {
 }
 
 pub(crate) fn valid_display(s: &str) -> bool {
-    s.starts_with("wayland-") && !s.contains('/') && !s.ends_with(".lock")
+    if s.contains('/') || s.contains('\0') || s.ends_with(".lock") {
+        return false;
+    }
+    if let Some(rest) = s.strip_prefix("wayland-") {
+        return !rest.is_empty();
+    }
+    if let Some(rest) = s.strip_prefix("gamescope-") {
+        // Only gamescope-<digits> are display sockets (excludes gamescope-0-ei,
+        // gamescope-0-ei.lock, gamescope-limiter-*, etc.).
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
 }
 
 pub fn rgb(hex: &str) -> Result<[u8; 3]> {
@@ -352,6 +363,20 @@ impl Action {
         }
     }
 
+    pub fn uses_keyboard(&self) -> bool {
+        match self {
+            Self::Key { .. } | Self::Text { .. } => true,
+            Self::IfDetected {
+                then, otherwise, ..
+            } => then.iter().any(Self::uses_keyboard) || otherwise.iter().any(Self::uses_keyboard),
+            Self::WaitUntil {
+                then, on_timeout, ..
+            } => then.iter().any(Self::uses_keyboard) || on_timeout.iter().any(Self::uses_keyboard),
+            Self::Repeat { steps, .. } => steps.iter().any(Self::uses_keyboard),
+            _ => false,
+        }
+    }
+
     pub fn first_trigger(&self) -> Option<&Trigger> {
         match self {
             Self::IfDetected {
@@ -409,6 +434,10 @@ impl Task {
 
     pub fn uses_mouse(&self) -> bool {
         self.actions.iter().any(Action::uses_mouse)
+    }
+
+    pub fn uses_keyboard(&self) -> bool {
+        self.actions.iter().any(Action::uses_keyboard)
     }
 
     pub fn first_trigger(&self) -> Option<&Trigger> {
@@ -704,5 +733,65 @@ mod tests {
         };
         let err = too_long_hold.validate().unwrap_err().to_string();
         assert!(err.contains("鼠标按住时长最长 10 秒"), "{err}");
+    }
+
+    #[test]
+    fn validates_wayland_and_gamescope_display_names() {
+        for ok in [
+            "wayland-0",
+            "wayland-1",
+            "wayland-custom",
+            "gamescope-0",
+            "gamescope-1",
+            "gamescope-12",
+        ] {
+            assert!(valid_display(ok), "expected valid display: {ok}");
+        }
+        for bad in [
+            "",
+            "wayland-",
+            "wayland-0.lock",
+            "wayland-../bad",
+            "gamescope-",
+            "gamescope-0-ei",
+            "gamescope-0.lock",
+            "gamescope-0-ei.lock",
+            "gamescope-limiter-XXoFHyl3",
+            "gamescope-abc",
+            "gamescope-0/1",
+            "../gamescope-0",
+            "gamescope-0\0",
+            "x11-0",
+        ] {
+            assert!(!valid_display(bad), "expected invalid display: {bad}");
+        }
+    }
+
+    #[test]
+    fn detects_keyboard_usage_in_nested_tasks() {
+        let task = Task {
+            id: "kbd-1".into(),
+            name: "gamescope-key".into(),
+            display: "gamescope-0".into(),
+            trigger: Trigger::Always,
+            actions: vec![Action::Repeat {
+                times: 1,
+                steps: vec![Action::IfDetected {
+                    trigger: Trigger::Point { x: 1, y: 1 },
+                    edge: false,
+                    then: vec![Action::Text {
+                        text: "hello".into(),
+                    }],
+                    otherwise: vec![],
+                }],
+            }],
+            interval: 200,
+            delay: 0,
+            count: 1,
+            edge: false,
+        };
+        task.validate().unwrap();
+        assert!(!task.uses_mouse());
+        assert!(task.uses_keyboard());
     }
 }

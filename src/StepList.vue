@@ -16,10 +16,10 @@ import {
   Terminal,
   Eye,
   ChevronDown,
-  ChevronRight,
   GripVertical,
 } from 'lucide-vue-next'
 import { actions, action, cloneStep, triggers } from './tasks'
+import { useCollapseHooks, useFlipLeaveHook } from './motion'
 import TriggerFields from './TriggerFields.vue'
 import MouseActionFields from './MouseActionFields.vue'
 import KeyRecorder from './KeyRecorder.vue'
@@ -78,6 +78,9 @@ const addBarRef = ref(null)
 const expandedElse = ref(new Set())
 const expandedTimeout = ref(new Set())
 const collapsedBlocks = ref(new Set())
+
+const collapseHooks = useCollapseHooks(260)
+const onFlipBeforeLeave = useFlipLeaveHook()
 
 // Local drag-and-drop state scoped to this StepList instance
 const listInstanceId = crypto.randomUUID()
@@ -303,15 +306,17 @@ onUnmounted(() => {
       tag="div"
       class="step-list"
       :class="{ 'has-rail': steps.length > 0 }"
+      @before-leave="onFlipBeforeLeave"
     >
       <div
         v-for="(step, i) in steps"
         :key="stepId(step)"
-        class="step-node-row"
+        class="step-node-row step-node-stagger"
         :class="{
           'is-dragging': draggingIndex === i,
           'is-drag-over': dragOverIndex === i && draggingIndex !== i,
         }"
+        :style="{ '--stagger-i': i }"
         @dragover="onDragOver($event, i)"
         @drop="onDrop($event, i)"
       >
@@ -347,14 +352,17 @@ onUnmounted(() => {
 
             <button
               v-if="isBlock(step.kind)"
+              v-ripple.center
               type="button"
               class="icon step-collapse-btn"
               :title="isCollapsed(step) ? '展开流程块' : '折叠流程块'"
               :aria-expanded="!isCollapsed(step)"
               @click.stop="toggleCollapse(step)"
             >
-              <ChevronRight v-if="isCollapsed(step)" />
-              <ChevronDown v-else />
+              <ChevronDown
+                class="collapse-chevron"
+                :class="{ 'is-rotated': isCollapsed(step) }"
+              />
             </button>
 
             <span class="step-kind-tile" :class="`kind-${step.kind}`" aria-hidden="true">
@@ -374,6 +382,7 @@ onUnmounted(() => {
 
             <div class="step-controls">
               <button
+                v-ripple.center
                 type="button"
                 class="icon"
                 title="上移"
@@ -383,6 +392,7 @@ onUnmounted(() => {
                 <ArrowUp />
               </button>
               <button
+                v-ripple.center
                 type="button"
                 class="icon"
                 title="下移"
@@ -392,6 +402,7 @@ onUnmounted(() => {
                 <ArrowDown />
               </button>
               <button
+                v-ripple.center
                 type="button"
                 class="icon"
                 title="复制步骤"
@@ -401,6 +412,7 @@ onUnmounted(() => {
                 <Copy />
               </button>
               <button
+                v-ripple.center
                 type="button"
                 class="icon"
                 title="移除步骤"
@@ -413,239 +425,260 @@ onUnmounted(() => {
           </div>
 
           <!-- Block: ifDetected -->
-          <template v-if="step.kind === 'ifDetected' && !isCollapsed(step)">
-            <div class="block-trigger-box">
-              <TriggerFields
-                v-model="step.trigger"
-                :display="display"
-                :disabled="disabled"
-                compact
-                @error="$emit('error', $event)"
-                @open-preview="onBlockPreview(step, $event)"
-              />
-              <label v-if="step.trigger?.kind !== 'point'" class="line">
-                <input type="checkbox" v-model="step.edge" :disabled="disabled" />
-                目标消失后再次出现才触发
-              </label>
-            </div>
-            <div class="block-body">
-              <div class="branch-section branch-then">
-                <div class="branch-header">
-                  <span class="branch-pill is-then">命中后执行 · {{ step.then.length }} 步</span>
-                </div>
-                <StepList
-                  v-model="step.then"
+          <Transition v-if="step.kind === 'ifDetected'" v-bind="collapseHooks">
+            <div v-if="!isCollapsed(step)" class="block-collapse-wrap">
+              <div class="block-trigger-box">
+                <TriggerFields
+                  v-model="step.trigger"
                   :display="display"
-                  :depth="depth + 1"
                   :disabled="disabled"
-                  :active-trigger-obj="activeTriggerObj"
-                  :upstream-hit="true"
+                  compact
                   @error="$emit('error', $event)"
-                  @preview-trigger="$emit('preview-trigger', $event)"
-                  @select-trigger="$emit('select-trigger', $event)"
+                  @open-preview="onBlockPreview(step, $event)"
                 />
-              </div>
-
-              <div v-if="showElse(step)" class="branch-section branch-else">
-                <div class="branch-header">
-                  <span class="branch-pill is-else">未命中时执行 · {{ step.otherwise.length }} 步</span>
-                  <button
-                    v-if="!step.otherwise.length"
-                    type="button"
-                    class="sm"
+                <label v-if="step.trigger?.kind !== 'point'" class="line">
+                  <input
+                    type="checkbox"
+                    class="md-checkbox"
+                    v-model="step.edge"
                     :disabled="disabled"
-                    @click="toggleElse(step, false)"
+                  />
+                  目标消失后再次出现才触发
+                </label>
+              </div>
+              <div class="block-body">
+                <div class="branch-section branch-then">
+                  <div class="branch-header">
+                    <span class="branch-pill is-then">命中后执行 · {{ step.then.length }} 步</span>
+                  </div>
+                  <StepList
+                    v-model="step.then"
+                    :display="display"
+                    :depth="depth + 1"
+                    :disabled="disabled"
+                    :active-trigger-obj="activeTriggerObj"
+                    :upstream-hit="true"
+                    @error="$emit('error', $event)"
+                    @preview-trigger="$emit('preview-trigger', $event)"
+                    @select-trigger="$emit('select-trigger', $event)"
+                  />
+                </div>
+
+                <Transition v-bind="collapseHooks">
+                  <div v-if="showElse(step)" class="branch-section branch-else">
+                    <div class="branch-header">
+                      <span class="branch-pill is-else">未命中时执行 · {{ step.otherwise.length }} 步</span>
+                      <button
+                        v-if="!step.otherwise.length"
+                        v-ripple
+                        type="button"
+                        class="sm"
+                        :disabled="disabled"
+                        @click="toggleElse(step, false)"
+                      >
+                        收起
+                      </button>
+                    </div>
+                    <StepList
+                      v-model="step.otherwise"
+                      :display="display"
+                      :depth="depth + 1"
+                      :disabled="disabled"
+                      :active-trigger-obj="activeTriggerObj"
+                      :upstream-hit="stepHasUpstreamHit(i)"
+                      @error="$emit('error', $event)"
+                      @preview-trigger="$emit('preview-trigger', $event)"
+                      @select-trigger="$emit('select-trigger', $event)"
+                    />
+                  </div>
+                </Transition>
+                <div v-if="!showElse(step)" class="branch-toggle-row">
+                  <button
+                    v-ripple
+                    type="button"
+                    class="outline sm"
+                    :disabled="disabled"
+                    @click="toggleElse(step, true)"
                   >
-                    收起
+                    <Plus />添加未命中分支
                   </button>
                 </div>
-                <StepList
-                  v-model="step.otherwise"
-                  :display="display"
-                  :depth="depth + 1"
-                  :disabled="disabled"
-                  :active-trigger-obj="activeTriggerObj"
-                  :upstream-hit="stepHasUpstreamHit(i)"
-                  @error="$emit('error', $event)"
-                  @preview-trigger="$emit('preview-trigger', $event)"
-                  @select-trigger="$emit('select-trigger', $event)"
-                />
-              </div>
-              <div v-else class="branch-toggle-row">
-                <button
-                  type="button"
-                  class="outline sm"
-                  :disabled="disabled"
-                  @click="toggleElse(step, true)"
-                >
-                  <Plus />添加未命中分支
-                </button>
               </div>
             </div>
-          </template>
+          </Transition>
 
           <!-- Block: waitUntil -->
-          <template v-else-if="step.kind === 'waitUntil' && !isCollapsed(step)">
-            <div class="block-trigger-box">
-              <TriggerFields
-                v-model="step.trigger"
-                :display="display"
-                :disabled="disabled"
-                compact
-                @error="$emit('error', $event)"
-                @open-preview="onBlockPreview(step, $event)"
-              />
-              <div class="row">
-                <div class="preset-input-group">
-                  <label>
-                    超时时间 (ms, 0=无限)
-                    <input
-                      type="number"
-                      required
-                      min="0"
-                      max="3600000"
-                      class="mono"
-                      v-model.number="step.timeout"
-                      :disabled="disabled"
-                    />
-                  </label>
-                  <div class="quick-mini-chips" role="group" aria-label="超时时间预设">
-                    <button
-                      v-for="p in TIMEOUT_PRESETS"
-                      :key="p.ms"
-                      type="button"
-                      class="mini-chip mono"
-                      :class="{ active: step.timeout === p.ms }"
-                      :disabled="disabled"
-                      @click="step.timeout = p.ms"
-                    >
-                      {{ p.label }}
-                    </button>
-                  </div>
-                </div>
-
-                <div class="preset-input-group">
-                  <label>
-                    轮询间隔 (ms)
-                    <input
-                      type="number"
-                      required
-                      min="50"
-                      max="60000"
-                      class="mono"
-                      v-model.number="step.interval"
-                      :disabled="disabled"
-                    />
-                  </label>
-                  <div class="quick-mini-chips" role="group" aria-label="轮询间隔预设">
-                    <button
-                      v-for="p in POLL_PRESETS"
-                      :key="p.ms"
-                      type="button"
-                      class="mini-chip mono"
-                      :class="{ active: step.interval === p.ms }"
-                      :disabled="disabled"
-                      @click="step.interval = p.ms"
-                    >
-                      {{ p.label }}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-            <div class="block-body">
-              <div class="branch-section branch-then">
-                <div class="branch-header">
-                  <span class="branch-pill is-then">出现后执行 · {{ step.then.length }} 步</span>
-                </div>
-                <StepList
-                  v-model="step.then"
+          <Transition v-else-if="step.kind === 'waitUntil'" v-bind="collapseHooks">
+            <div v-if="!isCollapsed(step)" class="block-collapse-wrap">
+              <div class="block-trigger-box">
+                <TriggerFields
+                  v-model="step.trigger"
                   :display="display"
-                  :depth="depth + 1"
                   :disabled="disabled"
-                  :active-trigger-obj="activeTriggerObj"
-                  :upstream-hit="true"
+                  compact
                   @error="$emit('error', $event)"
-                  @preview-trigger="$emit('preview-trigger', $event)"
-                  @select-trigger="$emit('select-trigger', $event)"
+                  @open-preview="onBlockPreview(step, $event)"
                 />
-              </div>
+                <div class="row">
+                  <div class="preset-input-group">
+                    <label>
+                      超时时间 (ms, 0=无限)
+                      <input
+                        type="number"
+                        required
+                        min="0"
+                        max="3600000"
+                        class="mono"
+                        v-model.number="step.timeout"
+                        :disabled="disabled"
+                      />
+                    </label>
+                    <div class="quick-mini-chips" role="group" aria-label="超时时间预设">
+                      <button
+                        v-for="p in TIMEOUT_PRESETS"
+                        :key="p.ms"
+                        v-ripple
+                        type="button"
+                        class="mini-chip mono"
+                        :class="{ active: step.timeout === p.ms }"
+                        :disabled="disabled"
+                        @click="step.timeout = p.ms"
+                      >
+                        {{ p.label }}
+                      </button>
+                    </div>
+                  </div>
 
-              <div v-if="showTimeout(step)" class="branch-section branch-timeout">
-                <div class="branch-header">
-                  <span class="branch-pill is-timeout">
-                    超时后执行 · {{ (step.onTimeout || []).length }} 步
-                  </span>
-                  <button
-                    v-if="!(step.onTimeout && step.onTimeout.length)"
-                    type="button"
-                    class="sm"
+                  <div class="preset-input-group">
+                    <label>
+                      轮询间隔 (ms)
+                      <input
+                        type="number"
+                        required
+                        min="50"
+                        max="60000"
+                        class="mono"
+                        v-model.number="step.interval"
+                        :disabled="disabled"
+                      />
+                    </label>
+                    <div class="quick-mini-chips" role="group" aria-label="轮询间隔预设">
+                      <button
+                        v-for="p in POLL_PRESETS"
+                        :key="p.ms"
+                        v-ripple
+                        type="button"
+                        class="mini-chip mono"
+                        :class="{ active: step.interval === p.ms }"
+                        :disabled="disabled"
+                        @click="step.interval = p.ms"
+                      >
+                        {{ p.label }}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="block-body">
+                <div class="branch-section branch-then">
+                  <div class="branch-header">
+                    <span class="branch-pill is-then">出现后执行 · {{ step.then.length }} 步</span>
+                  </div>
+                  <StepList
+                    v-model="step.then"
+                    :display="display"
+                    :depth="depth + 1"
                     :disabled="disabled"
-                    @click="toggleTimeout(step, false)"
+                    :active-trigger-obj="activeTriggerObj"
+                    :upstream-hit="true"
+                    @error="$emit('error', $event)"
+                    @preview-trigger="$emit('preview-trigger', $event)"
+                    @select-trigger="$emit('select-trigger', $event)"
+                  />
+                </div>
+
+                <Transition v-bind="collapseHooks">
+                  <div v-if="showTimeout(step)" class="branch-section branch-timeout">
+                    <div class="branch-header">
+                      <span class="branch-pill is-timeout">
+                        超时后执行 · {{ (step.onTimeout || []).length }} 步
+                      </span>
+                      <button
+                        v-if="!(step.onTimeout && step.onTimeout.length)"
+                        v-ripple
+                        type="button"
+                        class="sm"
+                        :disabled="disabled"
+                        @click="toggleTimeout(step, false)"
+                      >
+                        收起
+                      </button>
+                    </div>
+                    <StepList
+                      v-model="step.onTimeout"
+                      :display="display"
+                      :depth="depth + 1"
+                      :disabled="disabled"
+                      :active-trigger-obj="activeTriggerObj"
+                      :upstream-hit="stepHasUpstreamHit(i)"
+                      @error="$emit('error', $event)"
+                      @preview-trigger="$emit('preview-trigger', $event)"
+                      @select-trigger="$emit('select-trigger', $event)"
+                    />
+                  </div>
+                </Transition>
+                <div v-if="!showTimeout(step)" class="branch-toggle-row">
+                  <button
+                    v-ripple
+                    type="button"
+                    class="outline sm"
+                    :disabled="disabled"
+                    @click="toggleTimeout(step, true)"
                   >
-                    收起
+                    <Plus />添加超时分支
                   </button>
                 </div>
-                <StepList
-                  v-model="step.onTimeout"
-                  :display="display"
-                  :depth="depth + 1"
-                  :disabled="disabled"
-                  :active-trigger-obj="activeTriggerObj"
-                  :upstream-hit="stepHasUpstreamHit(i)"
-                  @error="$emit('error', $event)"
-                  @preview-trigger="$emit('preview-trigger', $event)"
-                  @select-trigger="$emit('select-trigger', $event)"
-                />
-              </div>
-              <div v-else class="branch-toggle-row">
-                <button
-                  type="button"
-                  class="outline sm"
-                  :disabled="disabled"
-                  @click="toggleTimeout(step, true)"
-                >
-                  <Plus />添加超时分支
-                </button>
               </div>
             </div>
-          </template>
+          </Transition>
 
           <!-- Block: repeat -->
-          <template v-else-if="step.kind === 'repeat' && !isCollapsed(step)">
-            <div class="row">
-              <label>
-                重复次数 (1–10000)
-                <input
-                  type="number"
-                  required
-                  min="1"
-                  max="10000"
-                  class="mono"
-                  v-model.number="step.times"
-                  :disabled="disabled"
-                />
-              </label>
-            </div>
-            <div class="block-body">
-              <div class="branch-section branch-repeat">
-                <div class="branch-header">
-                  <span class="branch-pill is-repeat">循环体 · {{ step.steps.length }} 步</span>
+          <Transition v-else-if="step.kind === 'repeat'" v-bind="collapseHooks">
+            <div v-if="!isCollapsed(step)" class="block-collapse-wrap">
+              <div class="row">
+                <label>
+                  重复次数 (1–10000)
+                  <input
+                    type="number"
+                    required
+                    min="1"
+                    max="10000"
+                    class="mono"
+                    v-model.number="step.times"
+                    :disabled="disabled"
+                  />
+                </label>
+              </div>
+              <div class="block-body">
+                <div class="branch-section branch-repeat">
+                  <div class="branch-header">
+                    <span class="branch-pill is-repeat">循环体 · {{ step.steps.length }} 步</span>
+                  </div>
+                  <StepList
+                    v-model="step.steps"
+                    :display="display"
+                    :depth="depth + 1"
+                    :disabled="disabled"
+                    :active-trigger-obj="activeTriggerObj"
+                    :upstream-hit="stepHasUpstreamHit(i)"
+                    @error="$emit('error', $event)"
+                    @preview-trigger="$emit('preview-trigger', $event)"
+                    @select-trigger="$emit('select-trigger', $event)"
+                  />
                 </div>
-                <StepList
-                  v-model="step.steps"
-                  :display="display"
-                  :depth="depth + 1"
-                  :disabled="disabled"
-                  :active-trigger-obj="activeTriggerObj"
-                  :upstream-hit="stepHasUpstreamHit(i)"
-                  @error="$emit('error', $event)"
-                  @preview-trigger="$emit('preview-trigger', $event)"
-                  @select-trigger="$emit('select-trigger', $event)"
-                />
               </div>
             </div>
-          </template>
+          </Transition>
 
           <!-- Leaf: mouse -->
           <template v-else-if="step.kind === 'mouse'">
@@ -693,6 +726,7 @@ onUnmounted(() => {
               <button
                 v-for="p in WAIT_PRESETS"
                 :key="p.ms"
+                v-ripple
                 type="button"
                 class="mini-chip mono"
                 :class="{ active: step.ms === p.ms }"
@@ -728,6 +762,7 @@ onUnmounted(() => {
     <div ref="addBarRef" class="add-step-bar">
       <div class="add-step-row">
         <button
+          v-ripple
           type="button"
           :class="depth === 0 ? 'tonal' : 'outline sm'"
           class="add-step-main-btn"
@@ -739,6 +774,7 @@ onUnmounted(() => {
 
         <div class="quick-add-strip" role="group" aria-label="快速添加">
           <button
+            v-ripple
             type="button"
             class="quick-add-chip"
             :disabled="disabled"
@@ -747,6 +783,7 @@ onUnmounted(() => {
             + 鼠标
           </button>
           <button
+            v-ripple
             type="button"
             class="quick-add-chip"
             :disabled="disabled"
@@ -756,6 +793,7 @@ onUnmounted(() => {
           </button>
           <button
             v-if="depth < 5"
+            v-ripple
             type="button"
             class="quick-add-chip"
             :disabled="disabled"
@@ -774,6 +812,7 @@ onUnmounted(() => {
               <button
                 v-for="kind in BLOCK_KINDS"
                 :key="kind"
+                v-ripple
                 type="button"
                 class="tonal"
                 :disabled="disabled"
@@ -789,6 +828,7 @@ onUnmounted(() => {
               <button
                 v-for="kind in LEAF_KINDS"
                 :key="kind"
+                v-ripple
                 type="button"
                 :disabled="disabled"
                 @click="addStep(kind)"

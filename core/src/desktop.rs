@@ -1,4 +1,5 @@
 use crate::{
+    gamescope,
     model::{Action, Button, MouseTarget, key_args, valid_display as valid},
     vision::Hit,
 };
@@ -14,7 +15,10 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -41,7 +45,7 @@ fn runtime() -> Result<PathBuf> {
         .context("缺少 XDG_RUNTIME_DIR")?
         .into())
 }
-fn open_socket(path: &Path) -> Result<fs::File> {
+pub(crate) fn open_socket(path: &Path) -> Result<fs::File> {
     let socket = fs::File::options()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
@@ -53,7 +57,7 @@ fn open_socket(path: &Path) -> Result<fs::File> {
     Ok(socket)
 }
 
-fn connect(socket: &fs::File) -> Result<Connection> {
+pub(crate) fn connect_stream(socket: &fs::File) -> Result<UnixStream> {
     use std::os::fd::{AsRawFd, FromRawFd};
     // Connect to the checked inode even if the directory entry is replaced.
     let path = format!("/proc/self/fd/{}", socket.as_raw_fd());
@@ -75,7 +79,11 @@ fn connect(socket: &fs::File) -> Result<Connection> {
     if unsafe { libc::connect(fd, (&raw const addr).cast(), len) } < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    Ok(Connection::from_socket(stream)?)
+    Ok(stream)
+}
+
+fn connect(socket: &fs::File) -> Result<Connection> {
+    Ok(Connection::from_socket(connect_stream(socket)?)?)
 }
 
 /// Hold the original inode through delays and exclude other Waytok runners
@@ -138,16 +146,28 @@ pub fn displays() -> Result<Vec<Display>> {
         let Ok(socket) = open_socket(&e.path()) else {
             continue;
         };
-        let result = connect(&socket).and_then(|c| Registry::read(&c, &AtomicBool::new(false)));
+        let stop = AtomicBool::new(false);
+        let result = connect(&socket).and_then(|c| Registry::read(&c, &stop));
         let online = result.is_ok();
         let globals = result.map(|(globals, _, _)| globals).unwrap_or_default();
+        let mut mouse = globals.mouse.is_some();
+        let mut keyboard = globals.keyboard;
+        let capture = globals.capture || globals.gamescope_control.is_some_and(|v| v >= 3);
+        if online
+            && (!mouse || !keyboard)
+            && let Ok(ei_socket) = open_socket(&dir.join(format!("{name}-ei")))
+            && let Ok(caps) = gamescope::probe_ei(&ei_socket, &stop)
+        {
+            mouse |= caps.mouse;
+            keyboard |= caps.keyboard;
+        }
         list.push(Display {
             current: e.path() == current,
             name,
             online,
-            mouse: globals.mouse.is_some(),
-            keyboard: globals.keyboard,
-            capture: globals.capture,
+            mouse,
+            keyboard,
+            capture,
         });
     }
     list.sort_by(|a, b| (!a.online, !a.current, &a.name).cmp(&(!b.online, !b.current, &b.name)));
@@ -166,12 +186,16 @@ pub fn capture(display: &str) -> Result<RgbImage> {
 
 pub(crate) fn capture_cancellable(display: &str, stop: &AtomicBool) -> Result<RgbImage> {
     check(stop)?;
-    ensure!(
-        valid(display)
-            && fs::symlink_metadata(runtime()?.join(display))
-                .is_ok_and(|m| m.file_type().is_socket()),
-        "找不到会话 {display}"
-    );
+    ensure!(valid(display), "找不到会话 {display}");
+    let dir = runtime()?;
+    let socket =
+        open_socket(&dir.join(display)).with_context(|| format!("找不到会话 {display}"))?;
+    let connection = connect(&socket)?;
+    let (globals, _, _) = Registry::read(&connection, stop)?;
+    drop(connection);
+    if !globals.capture && globals.gamescope_control.is_some_and(|v| v >= 3) {
+        return gamescope::capture(&socket, &dir, stop);
+    }
     let mut cmd = command(display, "grim");
     cmd.args(["-s", "1", "-t", "ppm", "-"]);
     let bytes = read_frame(cmd, stop)?;
@@ -207,6 +231,7 @@ struct Registry {
     mouse: Option<u32>,
     keyboard: bool,
     capture: bool,
+    gamescope_control: Option<u32>,
 }
 impl Registry {
     fn read(
@@ -290,7 +315,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Registry {
         _: &QueueHandle<Self>,
     ) {
         if let wl_registry::Event::Global {
-            name, interface, ..
+            name,
+            interface,
+            version,
         } = e
         {
             match interface.as_str() {
@@ -299,6 +326,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Registry {
                 "zwlr_screencopy_manager_v1" | "ext_image_copy_capture_manager_v1" => {
                     s.capture = true
                 }
+                "gamescope_control" => s.gamescope_control = Some(version),
                 _ => {}
             }
         }
@@ -307,23 +335,106 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Registry {
 delegate_noop!(Registry: ignore Manager);
 delegate_noop!(Registry: ignore Pointer);
 
+enum MouseBackend {
+    Wayland {
+        connection: Connection,
+        pointer: Pointer,
+    },
+    Gamescope {
+        session: Mutex<gamescope::EiSession>,
+        display_socket: fs::File,
+    },
+}
+
 pub struct Mouse {
-    connection: Connection,
-    pointer: Pointer,
+    backend: MouseBackend,
 }
 impl Mouse {
     pub fn open(display: &str, stop: &AtomicBool) -> Result<Self> {
-        ensure!(valid(display), "会话名称无效");
-        let connection = connect(&open_socket(&runtime()?.join(display))?)?;
-        let (globals, reg, qh) = Registry::read(&connection, stop)?;
-        let manager: Manager = reg.bind(globals.mouse.context("此会话不支持虚拟鼠标")?, 1, &qh, ());
-        let pointer = manager.create_virtual_pointer(None, &qh, ());
-        sync(&connection, stop)?;
-        Ok(Self {
-            connection,
-            pointer,
-        })
+        Self::open_for_task(display, true, false, stop)?.context("此会话不支持虚拟鼠标")
     }
+
+    pub(crate) fn open_for_task(
+        display: &str,
+        need_mouse: bool,
+        need_keyboard: bool,
+        stop: &AtomicBool,
+    ) -> Result<Option<Self>> {
+        if !need_mouse && !need_keyboard {
+            return Ok(None);
+        }
+        ensure!(valid(display), "会话名称无效");
+        let dir = runtime()?;
+        let display_socket =
+            open_socket(&dir.join(display)).with_context(|| format!("找不到会话 {display}"))?;
+        let connection = connect(&display_socket)?;
+        let (globals, reg, qh) = Registry::read(&connection, stop)?;
+        if need_mouse {
+            if let Some(name) = globals.mouse {
+                let manager: Manager = reg.bind(name, 1, &qh, ());
+                let pointer = manager.create_virtual_pointer(None, &qh, ());
+                sync(&connection, stop)?;
+                return Ok(Some(Self {
+                    backend: MouseBackend::Wayland {
+                        connection,
+                        pointer,
+                    },
+                }));
+            }
+        } else if globals.keyboard {
+            // Standard Wayland keyboard-only task uses wtype directly.
+            return Ok(None);
+        }
+
+        let ei_path = dir.join(format!("{display}-ei"));
+        if let Ok(ei_socket) = open_socket(&ei_path) {
+            let ei = gamescope::EiSession::open(
+                &ei_socket,
+                &display_socket,
+                need_mouse,
+                need_keyboard,
+                stop,
+            )?;
+            return Ok(Some(Self {
+                backend: MouseBackend::Gamescope {
+                    session: Mutex::new(ei),
+                    display_socket,
+                },
+            }));
+        }
+
+        if need_mouse {
+            bail!("此会话不支持虚拟鼠标");
+        }
+        Ok(None)
+    }
+
+    fn try_open_gamescope_keyboard(display: &str, stop: &AtomicBool) -> Result<Option<Self>> {
+        if !valid(display) {
+            return Ok(None);
+        }
+        let Ok(dir) = runtime() else {
+            return Ok(None);
+        };
+        let Ok(ei_socket) = open_socket(&dir.join(format!("{display}-ei"))) else {
+            return Ok(None);
+        };
+        let display_socket =
+            open_socket(&dir.join(display)).with_context(|| format!("找不到会话 {display}"))?;
+        let connection = connect(&display_socket)?;
+        let (globals, _, _) = Registry::read(&connection, stop)?;
+        if globals.keyboard {
+            return Ok(None);
+        }
+        let ei = gamescope::EiSession::open(&ei_socket, &display_socket, false, true, stop)?;
+        Ok(Some(Self {
+            backend: MouseBackend::Gamescope {
+                session: Mutex::new(ei),
+                display_socket,
+            },
+        }))
+    }
+
     fn send(
         &self,
         button: Button,
@@ -331,35 +442,45 @@ impl Mouse {
         hold_ms: u64,
         stop: &AtomicBool,
     ) -> Result<()> {
-        let p = &self.pointer;
-        if let Some((x, y, (w, h))) = position {
-            p.motion_absolute(now(), x, y, w, h);
-            p.frame();
-            sync(&self.connection, stop)?;
-        }
-        let code = match button {
-            Button::Left | Button::Double => 272,
-            Button::Right => 273,
-            Button::Middle => 274,
-            Button::Move => return Ok(()),
-        };
-        for i in 0..=u8::from(matches!(button, Button::Double)) {
-            if i > 0 {
-                wait(80, stop)?;
+        match &self.backend {
+            MouseBackend::Wayland {
+                connection,
+                pointer,
+            } => {
+                if let Some((x, y, (w, h))) = position {
+                    pointer.motion_absolute(now(), x, y, w, h);
+                    pointer.frame();
+                    sync(connection, stop)?;
+                }
+                let code = match button {
+                    Button::Left | Button::Double => 272,
+                    Button::Right => 273,
+                    Button::Middle => 274,
+                    Button::Move => return Ok(()),
+                };
+                for i in 0..=u8::from(matches!(button, Button::Double)) {
+                    if i > 0 {
+                        wait(80, stop)?;
+                    }
+                    check(stop)?;
+                    pointer.button(now(), code, ButtonState::Pressed);
+                    pointer.frame();
+                    if hold_ms > 0 {
+                        sync(connection, stop)?;
+                        wait(hold_ms, stop)?;
+                        check(stop)?;
+                    }
+                    pointer.button(now(), code, ButtonState::Released);
+                    pointer.frame();
+                    sync(connection, stop)?;
+                }
+                Ok(())
             }
-            check(stop)?;
-            p.button(now(), code, ButtonState::Pressed);
-            p.frame();
-            if hold_ms > 0 {
-                sync(&self.connection, stop)?;
-                wait(hold_ms, stop)?;
-                check(stop)?;
-            }
-            p.button(now(), code, ButtonState::Released);
-            p.frame();
-            sync(&self.connection, stop)?;
+            MouseBackend::Gamescope { session, .. } => session
+                .lock()
+                .unwrap()
+                .send_mouse(button, position, hold_ms, stop),
         }
-        Ok(())
     }
 }
 fn now() -> u32 {
@@ -467,11 +588,42 @@ pub fn perform(
         }
         Action::Wait { ms } => wait(*ms, stop),
         Action::Key { chord } => {
+            if let Some(m) = mouse {
+                if let MouseBackend::Gamescope { session, .. } = &m.backend {
+                    return session.lock().unwrap().send_key_chord(chord, stop);
+                }
+            } else if let Some(gs) = Mouse::try_open_gamescope_keyboard(display, stop)?
+                && let MouseBackend::Gamescope { session, .. } = &gs.backend
+            {
+                return session.lock().unwrap().send_key_chord(chord, stop);
+            }
             let mut c = command(display, "wtype");
             c.args(key_args(chord)?);
             run(c, stop)
         }
         Action::Text { text } => {
+            if let Some(m) = mouse {
+                if let MouseBackend::Gamescope {
+                    session,
+                    display_socket,
+                } = &m.backend
+                {
+                    return session
+                        .lock()
+                        .unwrap()
+                        .send_text(text, display_socket, stop);
+                }
+            } else if let Some(gs) = Mouse::try_open_gamescope_keyboard(display, stop)?
+                && let MouseBackend::Gamescope {
+                    session,
+                    display_socket,
+                } = &gs.backend
+            {
+                return session
+                    .lock()
+                    .unwrap()
+                    .send_text(text, display_socket, stop);
+            }
             let mut c = command(display, "wtype");
             c.args(["--", text]);
             run(c, stop)
@@ -662,5 +814,35 @@ mod tests {
             script: "test \"$WAYTOK_X:$WAYTOK_Y\" = 0:0".into(),
         };
         perform("wayland-0", None, &cmd, None, (0, 0), &stop).unwrap();
+    }
+
+    #[test]
+    fn session_guard_supports_gamescope_and_rejects_ei_socket() {
+        use std::os::unix::net::UnixListener;
+        let dir = env::temp_dir().join(format!("waytok-gs-session-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("gamescope-0");
+        let ei_path = dir.join("gamescope-0-ei");
+        let first = UnixListener::bind(&path).unwrap();
+        let _ei = UnixListener::bind(&ei_path).unwrap();
+
+        // Companion -ei socket is rejected as a display name.
+        assert!(SessionGuard::at(&dir, "gamescope-0-ei").is_err());
+
+        // gamescope-0 acquires waytok-gamescope-0.lock cleanly and tracks inode.
+        let guard = SessionGuard::at(&dir, "gamescope-0").unwrap();
+        guard.verify().unwrap();
+        assert!(dir.join("waytok-gamescope-0.lock").exists());
+        assert!(SessionGuard::at(&dir, "gamescope-0").is_err());
+        drop(first);
+        fs::remove_file(&path).unwrap();
+        let _second = UnixListener::bind(&path).unwrap();
+        assert!(guard.verify().is_err());
+        drop(guard);
+        SessionGuard::at(&dir, "gamescope-0")
+            .unwrap()
+            .verify()
+            .unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 }

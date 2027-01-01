@@ -33,6 +33,7 @@ import {
   Crosshair,
   Repeat,
   Image,
+  Gamepad2,
 } from 'lucide-vue-next'
 import {
   TASK_PRESETS,
@@ -51,6 +52,7 @@ import {
   extractSeedFromPalette,
   extractSeedFromImageElement,
 } from './theme'
+import { useSlidingIndicator } from './motion'
 import TriggerFields from './TriggerFields.vue'
 import StepList from './StepList.vue'
 import PreviewView from './PreviewView.vue'
@@ -103,10 +105,31 @@ const previewRef = ref(null)
 const logClearOffset = ref(0)
 
 const view = ref('editor')
+const VIEW_ORDER = { editor: 0, preview: 1, split: 2 }
+const viewAxis = ref('md-axis-next')
+const mainRef = ref(null)
+const isScrolled = ref(false)
+const navRef = ref(null)
+const viewTabsRef = ref(null)
 const selectedTriggerId = ref('')
 const previewMode = ref('detect')
 const previewFrame = ref(null)
 const pendingPreviewAction = ref(null)
+
+const {
+  indicatorStyle: navIndicatorStyle,
+  visible: navVisible,
+  sync: syncNavIndicator,
+} = useSlidingIndicator(navRef, 'button.active', 'y')
+
+const {
+  indicatorStyle: viewTabsStyle,
+  sync: syncViewTabs,
+} = useSlidingIndicator(viewTabsRef, 'button.active', 'x')
+
+function onMainScroll(e) {
+  isScrolled.value = (e.target?.scrollTop || 0) > 4
+}
 
 // Dynamic Theme & Wallpaper Studio state
 const theme = ref(loadThemeState())
@@ -127,6 +150,15 @@ let historyDebounce = null
 let restoringHistory = false
 
 const selected = computed(() => screens.value.find((s) => s.name === task.value.display))
+const isGamescopeSession = computed(() => {
+  const s = selected.value
+  if (!s) return false
+  return (
+    /^gamescope/i.test(s.name || '') ||
+    s.compositor === 'gamescope' ||
+    s.kind === 'gamescope'
+  )
+})
 const saved = computed(() => list.value.find((t) => t.id === task.value.id))
 const baseline = ref('')
 const dirty = computed(() => JSON.stringify(task.value) !== baseline.value)
@@ -228,6 +260,26 @@ watch(
       previewFrame.value = null
     }
   },
+)
+
+watch(
+  view,
+  (next, prev) => {
+    viewAxis.value = (VIEW_ORDER[next] ?? 0) >= (VIEW_ORDER[prev] ?? 0)
+      ? 'md-axis-next'
+      : 'md-axis-prev'
+    if (next === 'preview') isScrolled.value = false
+    nextTick(() => syncViewTabs())
+  },
+  { flush: 'post' },
+)
+
+watch(
+  [() => task.value.id, () => list.value.length],
+  () => {
+    nextTick(() => syncNavIndicator())
+  },
+  { flush: 'post' },
 )
 
 let timer
@@ -663,10 +715,11 @@ onUnmounted(() => {
     </div>
 
     <div ref="presetAnchor" class="new-task-row">
-      <button class="new" :disabled="locked" @click="select()">
+      <button v-ripple class="new" :disabled="locked" @click="select()">
         <Plus />新建任务
       </button>
       <button
+        v-ripple.center
         type="button"
         class="preset-trigger-btn"
         title="从预设模板新建"
@@ -686,6 +739,7 @@ onUnmounted(() => {
           <button
             v-for="preset in ORDERED_PRESETS"
             :key="preset.id"
+            v-ripple
             type="button"
             class="preset-item"
             role="menuitem"
@@ -708,18 +762,28 @@ onUnmounted(() => {
       任务库 <span class="mono">{{ list.length }}</span>
     </div>
 
-    <nav>
+    <nav ref="navRef" class="has-indicator">
+      <span
+        v-show="navVisible"
+        class="nav-active-pill"
+        :style="navIndicatorStyle"
+        aria-hidden="true"
+      />
       <button
         v-for="item in list"
         :key="item.id"
+        v-ripple
         :class="{ active: item.id === task.id }"
         :disabled="locked"
         @click="select(item)"
       >
-        <template v-if="state.running && started?.id === item.id">
-          <span class="live-dot" aria-hidden="true"></span>
-          <Activity class="running-icon" aria-label="运行中" />
-        </template>
+        <span
+          v-if="state.running && started?.id === item.id"
+          class="md-waveform"
+          aria-label="运行中"
+        >
+          <span></span><span></span><span></span>
+        </span>
         <Layers v-else />
         <div>
           <b>{{ item.name }}</b>
@@ -734,6 +798,7 @@ onUnmounted(() => {
     <div class="aside-footer">
       <div ref="themeAnchor" class="theme-anchor">
         <button
+          v-ripple
           type="button"
           class="theme-trigger full"
           :aria-expanded="themeOpen"
@@ -764,7 +829,7 @@ onUnmounted(() => {
         />
       </div>
 
-      <button class="log" @click="logs.showModal()">
+      <button v-ripple class="log" @click="logs.showModal()">
         <Activity />
         <span>运行记录</span>
         <span v-if="visibleLogs.length" class="log-count-pill mono">{{ visibleLogs.length }}</span>
@@ -773,8 +838,12 @@ onUnmounted(() => {
     </div>
   </aside>
 
-  <main :class="{ 'mode-preview': view === 'preview' }">
-    <header class="command-deck line">
+  <main
+    ref="mainRef"
+    :class="{ 'mode-preview': view === 'preview' }"
+    @scroll.passive="onMainScroll"
+  >
+    <header class="command-deck line" :class="{ 'is-scrolled': isScrolled }">
       <div class="title-cluster spacer">
         <div class="draft-status-row">
           <span
@@ -807,6 +876,7 @@ onUnmounted(() => {
 
       <div class="history-cluster" role="group" aria-label="编辑历史">
         <button
+          v-ripple.center
           type="button"
           class="icon"
           title="撤销 (Ctrl+Z)"
@@ -816,6 +886,7 @@ onUnmounted(() => {
           <Undo2 />
         </button>
         <button
+          v-ripple.center
           type="button"
           class="icon"
           title="重做 (Ctrl+Shift+Z)"
@@ -826,8 +897,15 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <div class="view-tabs" role="tablist" aria-label="工作区视图">
+      <div
+        ref="viewTabsRef"
+        class="view-tabs has-indicator"
+        role="tablist"
+        aria-label="工作区视图"
+      >
+        <span class="md-seg-indicator" :style="viewTabsStyle" aria-hidden="true" />
         <button
+          v-ripple
           type="button"
           role="tab"
           :aria-selected="view === 'editor'"
@@ -837,6 +915,7 @@ onUnmounted(() => {
           <ListTree />编辑流程
         </button>
         <button
+          v-ripple
           type="button"
           role="tab"
           :aria-selected="view === 'preview'"
@@ -846,6 +925,7 @@ onUnmounted(() => {
           <Eye />预览检测
         </button>
         <button
+          v-ripple
           type="button"
           role="tab"
           :aria-selected="view === 'split'"
@@ -857,17 +937,30 @@ onUnmounted(() => {
       </div>
 
       <div class="deck-actions line">
-        <button class="icon" title="复制任务" :disabled="locked" @click="duplicate">
+        <button
+          v-ripple.center
+          class="icon"
+          title="复制任务"
+          :disabled="locked"
+          @click="duplicate"
+        >
           <Copy />
         </button>
-        <button class="icon" title="删除任务" :disabled="locked || cannotDelete" @click="remove">
+        <button
+          v-ripple.center
+          class="icon"
+          title="删除任务"
+          :disabled="locked || cannotDelete"
+          @click="remove"
+        >
           <Trash2 />
         </button>
-        <button class="outline" :disabled="locked" @click="commit(false)">
+        <button v-ripple class="outline" :disabled="locked" @click="commit(false)">
           <Save />保存
         </button>
         <button
           v-if="state.running"
+          v-ripple
           class="danger"
           :title="'停止「' + state.name + '」'"
           @click="stop"
@@ -876,6 +969,7 @@ onUnmounted(() => {
         </button>
         <button
           v-else
+          v-ripple
           class="primary"
           :disabled="locked || !!unavailable"
           @click="commit(true)"
@@ -885,22 +979,27 @@ onUnmounted(() => {
       </div>
     </header>
 
-    <button
-      v-if="state.phase"
-      class="status"
-      :class="{ live: state.running }"
-      @click="logs.showModal()"
-    >
-      <span v-if="state.running" class="live-dot" aria-hidden="true"></span>
-      <Activity v-else />
-      <div class="spacer">
-        <small v-if="state.running">
-          按启动时的设置运行{{ started ? ' · ' + started.display : '' }}
-        </small>
-        {{ state.name }} · {{ state.phase }}
-      </div>
-      <span class="mono">检查 {{ state.cycles }} · 执行 {{ state.fired }}</span>
-    </button>
+    <Transition name="md-panel-fade">
+      <button
+        v-if="state.phase"
+        v-ripple
+        class="status"
+        :class="{ live: state.running }"
+        @click="logs.showModal()"
+      >
+        <span v-if="state.running" class="md-waveform" aria-hidden="true">
+          <span></span><span></span><span></span>
+        </span>
+        <Activity v-else />
+        <div class="spacer">
+          <small v-if="state.running">
+            按启动时的设置运行{{ started ? ' · ' + started.display : '' }}
+          </small>
+          {{ state.name }} · {{ state.phase }}
+        </div>
+        <span class="mono">检查 {{ state.cycles }} · 执行 {{ state.fired }}</span>
+      </button>
+    </Transition>
 
     <div class="session line wrap">
       <div class="session-select-group line">
@@ -915,6 +1014,7 @@ onUnmounted(() => {
           </option>
         </select>
         <button
+          v-ripple.center
           type="button"
           class="icon"
           title="刷新会话"
@@ -924,6 +1024,17 @@ onUnmounted(() => {
           <RefreshCw :class="{ spin: refreshing }" />
         </button>
       </div>
+
+      <span
+        v-if="selected"
+        class="protocol-chip"
+        :class="isGamescopeSession ? 'is-gamescope' : 'is-wayland'"
+      >
+        <Gamepad2 v-if="isGamescopeSession" />
+        <Monitor v-else />
+        {{ isGamescopeSession ? 'Gamescope' : 'Wayland' }}
+      </span>
+      <span v-if="selected?.current" class="protocol-chip is-current">当前</span>
 
       <div class="cap-pills" aria-label="会话协议支持">
         <span class="cap-pill" :class="selected?.capture ? 'is-ok' : 'is-warn'">
@@ -944,272 +1055,283 @@ onUnmounted(() => {
     </div>
 
     <!-- Starter Presets Strip for Brand-New Unsaved Drafts -->
-    <div v-if="!saved && view !== 'preview'" class="starter-strip">
-      <div class="starter-strip-label">
-        <Sparkles class="mini-icon" />
-        <span>快速开始模板</span>
+    <Transition name="md-panel-fade">
+      <div v-if="!saved && view !== 'preview'" class="starter-strip">
+        <div class="starter-strip-label">
+          <Sparkles class="mini-icon" />
+          <span>快速开始模板</span>
+        </div>
+        <div class="starter-chips">
+          <button
+            v-for="preset in ORDERED_PRESETS"
+            :key="preset.id"
+            v-ripple
+            type="button"
+            class="starter-chip"
+            :disabled="locked"
+            :title="preset.description"
+            @click="createFromPreset(preset.id)"
+          >
+            <component :is="PRESET_ICONS[preset.id]" class="mini-icon" />
+            <span>{{ preset.name }}</span>
+          </button>
+        </div>
       </div>
-      <div class="starter-chips">
-        <button
-          v-for="preset in ORDERED_PRESETS"
-          :key="preset.id"
-          type="button"
-          class="starter-chip"
-          :disabled="locked"
-          :title="preset.description"
-          @click="createFromPreset(preset.id)"
-        >
-          <component :is="PRESET_ICONS[preset.id]" class="mini-icon" />
-          <span>{{ preset.name }}</span>
-        </button>
-      </div>
-    </div>
+    </Transition>
 
     <!-- Unified Workspace Grid: Single Form Across Editor & Split Views -->
     <div class="workspace-body" :class="`is-${view}`">
-      <form
-        v-if="view !== 'preview'"
-        id="editor"
-        ref="editor"
-        class="workspace-form"
-        @submit.prevent
-        @invalid.capture="$event.target.closest('details')?.setAttribute('open', '')"
-      >
-        <fieldset :disabled="locked">
-          <div :class="view === 'editor' ? 'editor-layout' : 'split-editor-stack'">
-            <div class="column">
-              <!-- Legacy Root Trigger Migration Card -->
-              <section v-if="task.trigger && task.trigger.kind !== 'always'" class="legacy-card">
-                <div class="line wrap">
-                  <h2><span>!</span>全局前置触发条件</h2>
-                  <div class="spacer"></div>
-                  <button
-                    type="button"
-                    class="tonal sm"
+      <Transition :name="viewAxis">
+        <form
+          v-if="view !== 'preview'"
+          id="editor"
+          ref="editor"
+          class="workspace-form"
+          @submit.prevent
+          @invalid.capture="$event.target.closest('details')?.setAttribute('open', '')"
+        >
+          <fieldset :disabled="locked">
+            <div :class="view === 'editor' ? 'editor-layout' : 'split-editor-stack'">
+              <div class="column">
+                <!-- Legacy Root Trigger Migration Card -->
+                <section v-if="task.trigger && task.trigger.kind !== 'always'" class="legacy-card">
+                  <div class="line wrap">
+                    <h2><span>!</span>全局前置触发条件</h2>
+                    <div class="spacer"></div>
+                    <button
+                      v-ripple
+                      type="button"
+                      class="tonal sm"
+                      :disabled="locked"
+                      @click="migrateLegacyTrigger"
+                    >
+                      <ArrowRightLeft />转入步骤块
+                    </button>
+                  </div>
+                  <small>
+                    该任务使用旧版顶层触发条件，仍完全兼容；你也可以一键转入步骤流以支持嵌套和分支。
+                  </small>
+                  <TriggerFields
+                    v-model="task.trigger"
+                    :display="task.display"
                     :disabled="locked"
-                    @click="migrateLegacyTrigger"
-                  >
-                    <ArrowRightLeft />转入步骤块
-                  </button>
-                </div>
-                <small>
-                  该任务使用旧版顶层触发条件，仍完全兼容；你也可以一键转入步骤流以支持嵌套和分支。
-                </small>
-                <TriggerFields
-                  v-model="task.trigger"
-                  :display="task.display"
-                  :disabled="locked"
-                  :compact="view === 'split'"
-                  @error="tell"
-                  @open-preview="
-                    openPreviewForTrigger({ trigger: task.trigger, mode: $event.mode })
-                  "
-                />
-              </section>
+                    :compact="view === 'split'"
+                    @error="tell"
+                    @open-preview="
+                      openPreviewForTrigger({ trigger: task.trigger, mode: $event.mode })
+                    "
+                  />
+                </section>
 
-              <!-- Unified Step-Driven Workflow -->
-              <section class="pipeline-section">
-                <h2>
-                  <span>1</span>执行步骤流
-                  <small>{{ view === 'split' ? '点击触发块联动右侧画布' : '条件检测、等待、循环与动作按站台顺序编排' }}</small>
-                </h2>
-                <StepList
-                  :key="task.id"
-                  v-model="task.actions"
-                  :display="task.display"
-                  :disabled="locked"
-                  :active-trigger-obj="activeTriggerObj"
-                  :upstream-hit="Boolean(task.trigger && task.trigger.kind !== 'always')"
-                  @error="tell"
-                  @preview-trigger="openPreviewForTrigger"
-                  @select-trigger="selectTriggerObj"
-                />
-              </section>
-            </div>
+                <!-- Unified Step-Driven Workflow -->
+                <section class="pipeline-section">
+                  <h2>
+                    <span>1</span>执行步骤流
+                    <small>{{ view === 'split' ? '点击触发块联动右侧画布' : '条件检测、等待、循环与动作按站台顺序编排' }}</small>
+                  </h2>
+                  <StepList
+                    :key="task.id"
+                    v-model="task.actions"
+                    :display="task.display"
+                    :disabled="locked"
+                    :active-trigger-obj="activeTriggerObj"
+                    :upstream-hit="Boolean(task.trigger && task.trigger.kind !== 'always')"
+                    @error="tell"
+                    @preview-trigger="openPreviewForTrigger"
+                    @select-trigger="selectTriggerObj"
+                  />
+                </section>
+              </div>
 
-            <div class="column rhythm-telemetry-col">
-              <!-- Execution Rhythm & Visual Timeline Card -->
-              <section class="rhythm-card">
-                <h2><Clock3 />运行节奏</h2>
+              <div class="column rhythm-telemetry-col">
+                <!-- Execution Rhythm & Visual Timeline Card -->
+                <section class="rhythm-card">
+                  <h2><Clock3 />运行节奏</h2>
 
-                <div class="rhythm-timeline" aria-label="执行节奏示意">
-                  <div class="rhythm-node">
-                    <small>启动等待</small>
-                    <b class="mono">{{ formatMsShort(task.delay) }}</b>
+                  <div class="rhythm-timeline" aria-label="执行节奏示意">
+                    <div class="rhythm-node">
+                      <small>启动等待</small>
+                      <b class="mono">{{ formatMsShort(task.delay) }}</b>
+                    </div>
+                    <ChevronRight class="rhythm-arrow mini-icon" />
+                    <div class="rhythm-node is-accent">
+                      <small>步骤执行</small>
+                      <b class="mono">{{ stepCountLabel }}</b>
+                    </div>
+                    <ChevronRight class="rhythm-arrow mini-icon" />
+                    <div class="rhythm-node">
+                      <small>间隔冷却</small>
+                      <b class="mono">{{ formatMsShort(task.interval) }}</b>
+                    </div>
+                    <ChevronRight class="rhythm-arrow mini-icon" />
+                    <div class="rhythm-node is-tertiary">
+                      <small>循环模式</small>
+                      <b>{{ cycleModeLabel }}</b>
+                    </div>
                   </div>
-                  <ChevronRight class="rhythm-arrow mini-icon" />
-                  <div class="rhythm-node is-accent">
-                    <small>步骤执行</small>
-                    <b class="mono">{{ stepCountLabel }}</b>
-                  </div>
-                  <ChevronRight class="rhythm-arrow mini-icon" />
-                  <div class="rhythm-node">
-                    <small>间隔冷却</small>
-                    <b class="mono">{{ formatMsShort(task.interval) }}</b>
-                  </div>
-                  <ChevronRight class="rhythm-arrow mini-icon" />
-                  <div class="rhythm-node is-tertiary">
-                    <small>循环模式</small>
-                    <b>{{ cycleModeLabel }}</b>
-                  </div>
-                </div>
 
-                <div class="preset-input-group">
-                  <label>
-                    启动等待 (ms)
-                    <input
-                      type="number"
-                      required
-                      min="0"
-                      max="3600000"
-                      class="mono"
-                      v-model.number="task.delay"
-                    />
-                  </label>
-                  <div class="quick-mini-chips" role="group" aria-label="启动等待预设">
+                  <div class="preset-input-group">
+                    <label>
+                      启动等待 (ms)
+                      <input
+                        type="number"
+                        required
+                        min="0"
+                        max="3600000"
+                        class="mono"
+                        v-model.number="task.delay"
+                      />
+                    </label>
+                    <div class="quick-mini-chips" role="group" aria-label="启动等待预设">
+                      <button
+                        v-for="p in DELAY_PRESETS"
+                        :key="p.ms"
+                        v-ripple
+                        type="button"
+                        class="mini-chip mono"
+                        :class="{ active: task.delay === p.ms }"
+                        @click="task.delay = p.ms"
+                      >
+                        {{ p.label }}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="preset-input-group">
+                    <label>
+                      检查间隔 (ms)
+                      <input
+                        type="number"
+                        required
+                        min="100"
+                        max="3600000"
+                        class="mono"
+                        v-model.number="task.interval"
+                      />
+                    </label>
+                    <div class="quick-mini-chips" role="group" aria-label="检查间隔预设">
+                      <button
+                        v-for="p in INTERVAL_PRESETS"
+                        :key="p.ms"
+                        v-ripple
+                        type="button"
+                        class="mini-chip mono"
+                        :class="{ active: task.interval === p.ms }"
+                        @click="task.interval = p.ms"
+                      >
+                        {{ p.label }}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="row align">
+                    <label>
+                      执行次数
+                      <input
+                        type="number"
+                        required
+                        min="0"
+                        max="4294967295"
+                        class="mono"
+                        v-model.number="task.count"
+                      />
+                    </label>
                     <button
-                      v-for="p in DELAY_PRESETS"
-                      :key="p.ms"
+                      v-ripple
                       type="button"
-                      class="mini-chip mono"
-                      :class="{ active: task.delay === p.ms }"
-                      @click="task.delay = p.ms"
+                      class="outline"
+                      :class="{ chosen: !task.count }"
+                      @click="task.count = task.count ? 0 : 1"
                     >
-                      {{ p.label }}
+                      {{ task.count ? '设为持续运行' : '持续运行 ✓' }}
                     </button>
                   </div>
-                </div>
 
-                <div class="preset-input-group">
-                  <label>
-                    检查间隔 (ms)
-                    <input
-                      type="number"
-                      required
-                      min="100"
-                      max="3600000"
-                      class="mono"
-                      v-model.number="task.interval"
-                    />
+                  <label
+                    v-if="task.trigger.kind !== 'always' && task.trigger.kind !== 'point'"
+                    class="line"
+                  >
+                    <input type="checkbox" class="md-checkbox" v-model="task.edge" />
+                    目标消失后再次出现才触发
                   </label>
-                  <div class="quick-mini-chips" role="group" aria-label="检查间隔预设">
-                    <button
-                      v-for="p in INTERVAL_PRESETS"
-                      :key="p.ms"
-                      type="button"
-                      class="mini-chip mono"
-                      :class="{ active: task.interval === p.ms }"
-                      @click="task.interval = p.ms"
-                    >
-                      {{ p.label }}
+                </section>
+
+                <!-- Live Activity & Telemetry Card (editor view) -->
+                <section v-if="view === 'editor'" class="telemetry-card">
+                  <div class="line">
+                    <h2><Terminal />实时遥测与日志</h2>
+                    <div class="spacer"></div>
+                    <button v-ripple type="button" class="outline sm" @click="logs.showModal()">
+                      全部日志
                     </button>
                   </div>
-                </div>
 
-                <div class="row align">
-                  <label>
-                    执行次数
-                    <input
-                      type="number"
-                      required
-                      min="0"
-                      max="4294967295"
-                      class="mono"
-                      v-model.number="task.count"
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    class="outline"
-                    :class="{ chosen: !task.count }"
-                    @click="task.count = task.count ? 0 : 1"
-                  >
-                    {{ task.count ? '设为持续运行' : '持续运行 ✓' }}
-                  </button>
-                </div>
-
-                <label
-                  v-if="task.trigger.kind !== 'always' && task.trigger.kind !== 'point'"
-                  class="line"
-                >
-                  <input type="checkbox" v-model="task.edge" />
-                  目标消失后再次出现才触发
-                </label>
-              </section>
-
-              <!-- Live Activity & Telemetry Card (editor view) -->
-              <section v-if="view === 'editor'" class="telemetry-card">
-                <div class="line">
-                  <h2><Terminal />实时遥测与日志</h2>
-                  <div class="spacer"></div>
-                  <button type="button" class="outline sm" @click="logs.showModal()">
-                    全部日志
-                  </button>
-                </div>
-
-                <div class="telemetry-stats">
-                  <div class="stat-tile">
-                    <small>检查周期</small>
-                    <b class="mono">{{ state.cycles ?? 0 }}</b>
+                  <div class="telemetry-stats">
+                    <div class="stat-tile">
+                      <small>检查周期</small>
+                      <b class="mono">{{ state.cycles ?? 0 }}</b>
+                    </div>
+                    <div class="stat-tile is-accent">
+                      <small>触发执行</small>
+                      <b class="mono">{{ state.fired ?? 0 }}</b>
+                    </div>
+                    <div class="stat-tile">
+                      <small>状态</small>
+                      <b>{{ state.running ? (state.phase || '运行中') : '待命' }}</b>
+                    </div>
                   </div>
-                  <div class="stat-tile is-accent">
-                    <small>触发执行</small>
-                    <b class="mono">{{ state.fired ?? 0 }}</b>
-                  </div>
-                  <div class="stat-tile">
-                    <small>状态</small>
-                    <b>{{ state.running ? (state.phase || '运行中') : '待命' }}</b>
-                  </div>
-                </div>
 
-                <div class="mini-log-console" aria-live="polite">
-                  <div v-if="!recentLogs.length" class="mini-log-empty">
-                    暂无运行日志，按 Ctrl+Enter 或点击右上角「运行」启动任务。
+                  <div class="mini-log-console" aria-live="polite">
+                    <div v-if="!recentLogs.length" class="mini-log-empty">
+                      暂无运行日志，按 Ctrl+Enter 或点击右上角「运行」启动任务。
+                    </div>
+                    <div
+                      v-for="(line, idx) in recentLogs"
+                      :key="idx"
+                      class="mini-log-line mono"
+                    >
+                      {{ line }}
+                    </div>
                   </div>
-                  <div
-                    v-for="(line, idx) in recentLogs"
-                    :key="idx"
-                    class="mini-log-line mono"
-                  >
-                    {{ line }}
-                  </div>
-                </div>
 
-                <div class="shortcut-legend" aria-label="快捷键提示">
-                  <span><kbd>Ctrl+S</kbd> 保存</span>
-                  <span><kbd>Ctrl+↵</kbd> 运行/停止</span>
-                  <span><kbd>Ctrl+Z</kbd> 撤销</span>
-                  <span><kbd>Esc</kbd> 停止</span>
-                </div>
-              </section>
+                  <div class="shortcut-legend" aria-label="快捷键提示">
+                    <span><kbd>Ctrl+S</kbd> 保存</span>
+                    <span><kbd>Ctrl+↵</kbd> 运行/停止</span>
+                    <span><kbd>Ctrl+Z</kbd> 撤销</span>
+                    <span><kbd>Esc</kbd> 停止</span>
+                  </div>
+                </section>
+              </div>
             </div>
-          </div>
-        </fieldset>
-      </form>
+          </fieldset>
+        </form>
+      </Transition>
 
       <!-- Live Preview Workspace (shared across preview & split without remounting) -->
-      <div
-        v-if="view !== 'editor'"
-        :class="view === 'preview' ? 'workspace-preview' : 'split-preview-pane'"
-      >
-        <PreviewView
-          ref="previewRef"
-          v-model:frame="previewFrame"
-          :task="task"
-          :display="task.display"
-          v-model:selected-trigger-id="selectedTriggerId"
-          :initial-mode="previewMode"
-          :busy="inspecting"
-          :dynamic-from-preview="theme.dynamicFromPreview"
-          :running="Boolean(state.running)"
-          :running-name="state.name || ''"
-          @busy="inspecting = $event"
-          @error="tell"
-          @notice="tell"
-          @palette-extracted="handlePaletteExtracted"
-          @stop="stop"
-        />
-      </div>
+      <Transition :name="viewAxis">
+        <div
+          v-if="view !== 'editor'"
+          :class="view === 'preview' ? 'workspace-preview' : 'split-preview-pane'"
+        >
+          <PreviewView
+            ref="previewRef"
+            v-model:frame="previewFrame"
+            :task="task"
+            :display="task.display"
+            v-model:selected-trigger-id="selectedTriggerId"
+            :initial-mode="previewMode"
+            :busy="inspecting"
+            :dynamic-from-preview="theme.dynamicFromPreview"
+            :running="Boolean(state.running)"
+            :running-name="state.name || ''"
+            @busy="inspecting = $event"
+            @error="tell"
+            @notice="tell"
+            @palette-extracted="handlePaletteExtracted"
+            @stop="stop"
+          />
+        </div>
+      </Transition>
     </div>
   </main>
 
@@ -1217,8 +1339,8 @@ onUnmounted(() => {
     <h3>{{ question }}</h3>
     <form method="dialog" class="line">
       <div class="spacer"></div>
-      <button>取消</button>
-      <button value="yes" class="primary">确认</button>
+      <button v-ripple>取消</button>
+      <button v-ripple value="yes" class="primary">确认</button>
     </form>
   </dialog>
 
@@ -1227,6 +1349,7 @@ onUnmounted(() => {
       <h3>最近一次运行</h3>
       <div class="spacer"></div>
       <button
+        v-ripple
         type="button"
         class="outline sm"
         :disabled="!visibleLogs.length"
@@ -1235,6 +1358,7 @@ onUnmounted(() => {
         <Copy class="mini-icon" />复制
       </button>
       <button
+        v-ripple
         type="button"
         class="outline sm"
         :disabled="!visibleLogs.length"
@@ -1242,13 +1366,15 @@ onUnmounted(() => {
       >
         <Eraser class="mini-icon" />清空
       </button>
-      <button class="icon" title="关闭" @click="logs.close()"><X /></button>
+      <button v-ripple.center class="icon" title="关闭" @click="logs.close()"><X /></button>
     </div>
     <p v-if="!visibleLogs.length">还没有运行记录</p>
     <p v-for="(log, i) in visibleLogs" :key="i" class="mono log-entry">{{ log }}</p>
   </dialog>
 
-  <button v-if="notice" role="status" class="notice" @click="notice = ''">
-    {{ notice }}<X />
-  </button>
+  <Transition name="md-snackbar">
+    <button v-if="notice" v-ripple role="status" class="notice" @click="notice = ''">
+      {{ notice }}<X />
+    </button>
+  </Transition>
 </template>

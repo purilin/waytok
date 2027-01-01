@@ -1,6 +1,7 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { Crosshair, MousePointerClick, RotateCcw, AlertTriangle, Sparkles } from 'lucide-vue-next'
+import { useSlidingIndicator } from './motion'
 
 const step = defineModel({ required: true })
 
@@ -26,6 +27,20 @@ const HOLD_PRESETS = [
 
 const isCurrent = computed(() => step.value?.target === 'current')
 const hasOffset = computed(() => Boolean(step.value?.dx || step.value?.dy))
+
+const buttonGroupRef = ref(null)
+const {
+  indicatorStyle: buttonIndicatorStyle,
+  sync: syncButtonIndicator,
+} = useSlidingIndicator(buttonGroupRef, 'button.active', 'x')
+
+watch(
+  [() => step.value?.button, isCurrent],
+  () => {
+    nextTick(() => syncButtonIndicator())
+  },
+  { flush: 'post' },
+)
 const holdValue = computed({
   get: () => (Number.isFinite(step.value?.hold) ? step.value.hold : 0),
   set: (v) => {
@@ -69,6 +84,7 @@ function resetOffsets() {
     <div class="mouse-target-block">
       <div class="mouse-mode-tiles" role="group" aria-label="点击位置模式">
         <button
+          v-ripple
           type="button"
           class="mouse-mode-tile"
           :class="{ active: !isCurrent }"
@@ -86,6 +102,7 @@ function resetOffsets() {
         </button>
 
         <button
+          v-ripple
           type="button"
           class="mouse-mode-tile"
           :class="{ active: isCurrent }"
@@ -103,17 +120,25 @@ function resetOffsets() {
         </button>
       </div>
 
-      <div v-if="isCurrent" class="mouse-mode-badge">
-        <Sparkles class="mini-icon" />
-        <span>不移动光标，适合 3D 游戏与锁视角场景</span>
-      </div>
+      <Transition name="md-panel-fade">
+        <div v-if="isCurrent" class="mouse-mode-badge">
+          <Sparkles class="mini-icon" />
+          <span>不移动光标，适合 3D 游戏与锁视角场景</span>
+        </div>
+      </Transition>
     </div>
 
-    <!-- Expressive Button Quick-Select Pills -->
-    <div class="mouse-button-group" role="group" aria-label="鼠标操作">
+    <!-- Expressive Button Quick-Select Pills with Sliding Indicator -->
+    <div ref="buttonGroupRef" class="mouse-button-group has-indicator" role="group" aria-label="鼠标操作">
+      <span
+        class="md-seg-indicator is-primary is-rounded-md"
+        :style="buttonIndicatorStyle"
+        aria-hidden="true"
+      />
       <button
         v-for="btn in BUTTONS"
         :key="btn.id"
+        v-ripple
         type="button"
         class="mouse-pill"
         :class="{ active: (step.button || 'left') === btn.id }"
@@ -127,53 +152,59 @@ function resetOffsets() {
     </div>
 
     <!-- Press Hold Duration with Visual Meter Bar -->
-    <div v-if="step.button !== 'move'" class="mouse-hold-card">
-      <div class="mouse-hold-row">
-        <span class="mouse-field-label">按住时长</span>
-        <div class="mouse-hold-chips" role="group" aria-label="按住时长预设">
-          <button
-            v-for="preset in HOLD_PRESETS"
-            :key="preset.value"
-            type="button"
-            class="mouse-chip"
-            :class="{ active: holdValue === preset.value }"
-            :disabled="disabled"
-            @click="holdValue = preset.value"
-          >
-            {{ preset.label }}
-          </button>
+    <Transition name="md-panel-fade">
+      <div v-if="step.button !== 'move'" class="mouse-hold-card">
+        <div class="mouse-hold-row">
+          <span class="mouse-field-label">按住时长</span>
+          <div class="mouse-hold-chips" role="group" aria-label="按住时长预设">
+            <button
+              v-for="preset in HOLD_PRESETS"
+              :key="preset.value"
+              v-ripple
+              type="button"
+              class="mouse-chip"
+              :class="{ active: holdValue === preset.value }"
+              :disabled="disabled"
+              @click="holdValue = preset.value"
+            >
+              {{ preset.label }}
+            </button>
+          </div>
+          <div class="mouse-hold-input">
+            <input
+              type="number"
+              min="0"
+              max="10000"
+              step="5"
+              aria-label="自定义按住时长（毫秒）"
+              v-model.number="holdValue"
+              :disabled="disabled"
+            />
+            <span class="mouse-unit mono">ms</span>
+          </div>
         </div>
-        <div class="mouse-hold-input">
-          <input
-            type="number"
-            min="0"
-            max="10000"
-            step="5"
-            aria-label="自定义按住时长（毫秒）"
-            v-model.number="holdValue"
-            :disabled="disabled"
-          />
-          <span class="mouse-unit mono">ms</span>
+
+        <div class="hold-meter" aria-hidden="true">
+          <div
+            class="hold-meter-fill"
+            :class="{ 'is-instant': holdValue === 0 }"
+            :style="{ width: `${holdBarPercent}%` }"
+          ></div>
         </div>
       </div>
+    </Transition>
 
-      <div class="hold-meter" aria-hidden="true">
-        <div
-          class="hold-meter-fill"
-          :class="{ 'is-instant': holdValue === 0 }"
-          :style="{ width: `${holdBarPercent}%` }"
-        ></div>
-      </div>
-    </div>
-
-    <!-- Relative Offset Section (ONLY rendered when targeting hit) -->
+    <!-- Relative Offset Section (ONLY rendered when targeting hit; synchronous unmount for instant DOM reactivity) -->
     <template v-if="!isCurrent">
-      <small v-if="!hasUpstreamHit" class="mouse-upstream-warn">
+      <small v-if="!hasUpstreamHit" class="mouse-upstream-warn md-reveal-in">
         <AlertTriangle class="mini-icon" />
         <span>此步骤前无视觉/坐标命中点，运行时将自动改为原地点击；建议直接选「原地点击」</span>
       </small>
 
-      <details class="mouse-offset-details" @vue:mounted="({ el }) => { el.open = !!(step.dx || step.dy) }">
+      <details
+        class="mouse-offset-details md-reveal-in"
+        @vue:mounted="({ el }) => { el.open = !!(step.dx || step.dy) }"
+      >
         <summary>
           <span>相对命中点偏移</span>
           <span v-if="hasOffset" class="mouse-offset-badge mono">
@@ -203,6 +234,7 @@ function resetOffsets() {
           </div>
           <div v-if="hasOffset" class="mouse-offset-actions">
             <button
+              v-ripple
               type="button"
               class="outline sm"
               :disabled="disabled"
@@ -241,51 +273,52 @@ function resetOffsets() {
   align-items: center;
   justify-content: flex-start;
   text-align: left;
-  gap: 9px;
-  padding: 9px 11px;
-  min-height: 50px;
-  border-radius: 15px;
-  background: var(--md-surface-container-low, var(--soft));
+  gap: 10px;
+  padding: 10px 12px;
+  min-height: 52px;
+  border-radius: var(--md-shape-lg);
+  background: var(--md-card-surface);
   color: var(--md-on-surface-variant);
-  border: 1.5px solid color-mix(in srgb, var(--md-outline-variant) 65%, transparent);
+  border: 1px solid var(--md-card-border);
   transition:
-    background-color 200ms var(--md-ease-emphasized, ease),
-    border-color 200ms var(--md-ease-emphasized, ease),
-    border-radius 280ms var(--md-spring-spatial, ease),
-    box-shadow 220ms ease,
-    transform 160ms ease;
+    background-color var(--md-dur-short4) var(--md-ease-standard),
+    color var(--md-dur-short4) var(--md-ease-standard),
+    border-color var(--md-dur-short4) var(--md-ease-standard),
+    border-radius var(--md-dur-medium1) var(--md-spring-spatial),
+    transform var(--md-dur-short3) var(--md-spring-spatial);
 }
 
 .mouse-mode-tile:enabled:hover {
-  background: var(--md-surface-container);
   color: var(--md-on-surface);
   border-color: var(--md-outline);
 }
 
 .mouse-mode-tile.active {
-  background: var(--md-hero-glow, none), var(--md-primary-container);
+  background: var(--md-primary-container);
   color: var(--md-on-primary-container);
-  border-color: color-mix(in srgb, var(--md-primary) 52%, transparent);
-  border-radius: 12px;
-  box-shadow: inset 0 1px 0 var(--md-specular-rim, rgba(255, 255, 255, 0.4)), var(--md-elev-1);
+  border-color: transparent;
+  border-radius: var(--md-shape-md);
 }
 
 .mode-icon-ring {
   width: 30px;
   height: 30px;
-  border-radius: 10px;
+  border-radius: var(--md-shape-sm);
   display: grid;
   place-items: center;
   flex-shrink: 0;
-  background: color-mix(in srgb, var(--md-on-surface) 7%, transparent);
+  background: var(--md-nested-surface);
   color: inherit;
-  transition: background-color 200ms ease, transform 220ms var(--md-spring-spatial, ease);
+  transition:
+    background-color var(--md-dur-short3) var(--md-ease-standard),
+    color var(--md-dur-short3) var(--md-ease-standard),
+    transform var(--md-dur-short4) var(--md-spring-expressive);
 }
 
 .mouse-mode-tile.active .mode-icon-ring {
   background: var(--md-primary);
   color: var(--md-on-primary);
-  transform: scale(1.04);
+  transform: scale(1.06);
 }
 
 .mode-copy {
@@ -296,14 +329,15 @@ function resetOffsets() {
 }
 
 .mode-title {
+  font: var(--md-type-label-md);
   font-size: 12.5px;
-  font-weight: 650;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .mode-sub {
+  font: var(--md-type-body-sm);
   font-size: 11px;
   opacity: 0.78;
   white-space: nowrap;
@@ -315,13 +349,12 @@ function resetOffsets() {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 11px;
-  border-radius: var(--md-shape-full, 9999px);
-  background: var(--md-accent-soft, var(--surface-wash));
-  border: 1px solid color-mix(in srgb, var(--md-primary) 24%, transparent);
+  padding: 6px 12px;
+  border-radius: var(--md-shape-full);
+  background: var(--md-primary-container);
   color: var(--md-on-primary-container);
-  font-size: 12px;
-  font-weight: 540;
+  font: var(--md-type-label-md);
+  font-weight: 500;
 }
 
 .mouse-mode-badge svg {
@@ -330,38 +363,40 @@ function resetOffsets() {
 }
 
 .mouse-button-group {
+  position: relative;
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 4px;
   padding: 4px;
-  border-radius: 14px;
-  background: var(--md-surface-container-low, var(--soft));
-  border: 1px solid var(--hairline, rgba(23, 23, 27, 0.085));
+  border-radius: var(--md-shape-lg);
+  background: var(--md-field-surface);
 }
 
 .mouse-pill {
+  position: relative;
+  z-index: 1;
   flex: 1 1 auto;
   min-width: 58px;
   min-height: 32px;
   padding: 0 10px;
-  font-size: 12.5px;
-  font-weight: 580;
+  font: var(--md-type-label-md);
   gap: 5px;
-  border-radius: 10px;
+  border-radius: var(--md-shape-md);
   background: transparent;
   color: var(--md-on-surface-variant);
-  border: 1px solid transparent;
 }
 
 .mouse-pill:enabled:hover {
   color: var(--md-on-surface);
-  background: var(--surface-hover, rgba(23, 23, 27, 0.05));
 }
 
 .mouse-pill.active {
   background: var(--md-primary);
   color: var(--md-on-primary);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), var(--md-elev-1);
+}
+
+.mouse-button-group.has-indicator .mouse-pill.active {
+  background: transparent;
 }
 
 .pill-glyph {
@@ -377,10 +412,9 @@ function resetOffsets() {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 9px 11px;
-  border-radius: 13px;
-  background: var(--md-surface-container-low, var(--soft));
-  border: 1px solid var(--hairline, rgba(23, 23, 27, 0.085));
+  padding: 10px 12px;
+  border-radius: var(--md-shape-md);
+  background: var(--md-field-surface);
 }
 
 .mouse-hold-row {
@@ -391,8 +425,7 @@ function resetOffsets() {
 }
 
 .mouse-field-label {
-  font-size: 12px;
-  font-weight: 600;
+  font: var(--md-type-label-md);
   color: var(--md-on-surface-variant);
   margin-right: 2px;
 }
@@ -405,25 +438,21 @@ function resetOffsets() {
 }
 
 .mouse-chip {
-  min-height: 27px;
-  padding: 0 9px;
-  font-size: 12px;
-  font-weight: 560;
-  border-radius: var(--md-shape-full, 9999px);
-  background: var(--md-surface-container);
+  min-height: 28px;
+  padding: 0 10px;
+  font: var(--md-type-label-sm);
+  border-radius: var(--md-shape-sm);
+  background: var(--md-card-surface);
   color: var(--md-on-surface-variant);
-  border: 1px solid transparent;
 }
 
 .mouse-chip:enabled:hover {
   color: var(--md-on-surface);
-  background: var(--md-surface-container-high);
 }
 
 .mouse-chip.active {
   background: var(--md-tertiary-container);
   color: var(--md-on-tertiary-container);
-  border-color: color-mix(in srgb, var(--md-tertiary) 35%, transparent);
 }
 
 .mouse-hold-input {
@@ -438,7 +467,7 @@ function resetOffsets() {
   min-height: 28px;
   padding: 3px 8px;
   font-size: 12.5px;
-  border-radius: 8px;
+  border-radius: var(--md-shape-sm);
   text-align: right;
   font-family: var(--md-font-mono);
 }
@@ -449,17 +478,17 @@ function resetOffsets() {
 }
 
 .hold-meter {
-  height: 5px;
-  border-radius: var(--md-shape-full, 9999px);
+  height: 6px;
+  border-radius: var(--md-shape-full);
   background: var(--md-surface-container-highest);
   overflow: hidden;
 }
 
 .hold-meter-fill {
   height: 100%;
-  border-radius: var(--md-shape-full, 9999px);
-  background: linear-gradient(90deg, var(--md-primary), var(--md-tertiary));
-  transition: width 240ms var(--md-spring-gentle, ease);
+  border-radius: var(--md-shape-full);
+  background: var(--md-primary);
+  transition: width var(--md-dur-medium1) var(--md-ease-emphasized);
 }
 
 .hold-meter-fill.is-instant {
@@ -471,12 +500,11 @@ function resetOffsets() {
   display: flex;
   align-items: flex-start;
   gap: 7px;
-  padding: 8px 11px;
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--md-tertiary-container) 55%, transparent);
-  border: 1px solid color-mix(in srgb, var(--md-tertiary) 30%, transparent);
+  padding: 8px 12px;
+  border-radius: var(--md-shape-md);
+  background: var(--md-tertiary-container);
   color: var(--md-on-tertiary-container);
-  font-size: 12px;
+  font: var(--md-type-body-sm);
   line-height: 1.45;
 }
 
@@ -487,20 +515,18 @@ function resetOffsets() {
 }
 
 .mouse-offset-details {
-  padding: 8px 11px;
-  border-radius: 13px;
-  background: var(--md-surface-container-low, var(--soft));
-  border: 1px solid var(--hairline, rgba(23, 23, 27, 0.085));
+  padding: 10px 12px;
+  border-radius: var(--md-shape-md);
+  background: var(--md-field-surface);
 }
 
 .mouse-offset-badge {
   margin-left: 8px;
   padding: 2px 8px;
-  border-radius: var(--md-shape-full, 9999px);
+  border-radius: var(--md-shape-full);
   background: var(--md-primary-container);
   color: var(--md-on-primary-container);
-  font-size: 11px;
-  font-weight: 640;
+  font: var(--md-type-label-sm);
 }
 
 .mouse-offset-grid {

@@ -181,17 +181,27 @@ export function generateScheme(seedHex = DEFAULT_SEED, dark = false) {
   const h3 = (h1 + 64) % 360
   const he = 26 // MD3 warm crimson error hue
 
-  // Expressive MD3 tonal balance: rich primary/secondary/tertiary + tasteful atmospheric surface tinting
+  // Expressive MD3 tonal balance: rich primary/secondary/tertiary + tasteful surface tinting
   const c1 = achromatic ? 0.030 : clamp(seedC * 1.12, 0.095, 0.155)
   const c2 = achromatic ? 0.015 : clamp(c1 * 0.48, 0.040, 0.068)
   const c3 = achromatic ? 0.044 : clamp(c1 * 0.88, 0.075, 0.125)
   const cn = achromatic ? 0.004 : 0.0115
   const cnv = achromatic ? 0.008 : 0.022
 
+  // M3 Expressive Fixed Roles (consistent across light and dark themes)
+  const primaryFixed = oklchToHex(0.905, clamp(c1 * 0.58, 0.036, 0.080), h1)
+  const primaryFixedDim = oklchToHex(0.81, clamp(c1 * 0.84, 0.070, 0.120), h1)
+  const onPrimaryFixed = ensureContrast(0.22, c1 * 0.9, h1, primaryFixed, 7.5, true)
+  const secondaryFixed = oklchToHex(0.912, c2 * 0.72, h2)
+  const onSecondaryFixed = ensureContrast(0.24, c2 * 0.9, h2, secondaryFixed, 7.5, true)
+  const tertiaryFixed = oklchToHex(0.908, clamp(c3 * 0.56, 0.036, 0.074), h3)
+  const onTertiaryFixed = ensureContrast(0.24, c3 * 0.88, h3, tertiaryFixed, 7.5, true)
+
   if (!dark) {
-    // Luminous atmospheric surfaces that carry the seed/wallpaper mood without losing crisp clarity
+    // Matte MD3 tonal surface progression
     const surface = oklchToHex(0.976, cn * 0.85, h1)
     const surfaceDim = oklchToHex(0.904, cn * 1.15, h1)
+    const surfaceBright = oklchToHex(0.988, cn * 0.7, h1)
     const surfaceContainerLowest = '#ffffff'
     const surfaceContainerLow = oklchToHex(0.958, cn * 0.98, h1)
     const surfaceContainer = oklchToHex(0.940, cn * 1.10, h1)
@@ -242,11 +252,20 @@ export function generateScheme(seedHex = DEFAULT_SEED, dark = false) {
       onTertiaryContainer,
       surface,
       surfaceDim,
+      surfaceBright,
+      surfaceTint: primary,
       surfaceContainerLowest,
       surfaceContainerLow,
       surfaceContainer,
       surfaceContainerHigh,
       surfaceContainerHighest,
+      primaryFixed,
+      primaryFixedDim,
+      onPrimaryFixed,
+      secondaryFixed,
+      onSecondaryFixed,
+      tertiaryFixed,
+      onTertiaryFixed,
       onSurface,
       onSurfaceVariant,
       outline,
@@ -262,9 +281,10 @@ export function generateScheme(seedHex = DEFAULT_SEED, dark = false) {
     }
   }
 
-  // Dark Mode MD3 Expressive Atmospheric Scheme
+  // Dark Mode MD3 Expressive Matte Surface Scheme
   const surface = oklchToHex(0.148, cn * 1.05, h1)
   const surfaceDim = oklchToHex(0.125, cn * 1.00, h1)
+  const surfaceBright = oklchToHex(0.305, cn * 1.3, h1)
   const surfaceContainerLowest = oklchToHex(0.112, cn * 0.95, h1)
   const surfaceContainerLow = oklchToHex(0.178, cn * 1.12, h1)
   const surfaceContainer = oklchToHex(0.208, cn * 1.20, h1)
@@ -315,11 +335,20 @@ export function generateScheme(seedHex = DEFAULT_SEED, dark = false) {
     onTertiaryContainer,
     surface,
     surfaceDim,
+    surfaceBright,
+    surfaceTint: primary,
     surfaceContainerLowest,
     surfaceContainerLow,
     surfaceContainer,
     surfaceContainerHigh,
     surfaceContainerHighest,
+    primaryFixed,
+    primaryFixedDim,
+    onPrimaryFixed,
+    secondaryFixed,
+    onSecondaryFixed,
+    tertiaryFixed,
+    onTertiaryFixed,
     onSurface,
     onSurfaceVariant,
     outline,
@@ -353,10 +382,10 @@ export function schemeToCssVars(scheme, dark) {
   vars['--hairline'] = isDark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(23, 23, 27, 0.085)'
   vars['--hairline-strong'] = isDark ? 'rgba(255, 255, 255, 0.16)' : 'rgba(23, 23, 27, 0.14)'
 
-  // Legacy aliases mapped cleanly so existing stylesheets & components stay cohesive
+  // Legacy aliases mapped cleanly to authentic M3 tonal containers
   vars['--bg'] = scheme.surface
-  vars['--panel'] = isDark ? scheme.surfaceContainer : scheme.surfaceContainerLowest
-  vars['--soft'] = isDark ? scheme.surfaceContainerHigh : scheme.surfaceContainer
+  vars['--panel'] = isDark ? scheme.surfaceContainerLow : scheme.surfaceContainerLowest
+  vars['--soft'] = isDark ? scheme.surfaceContainer : scheme.surfaceContainerLow
   vars['--ink'] = scheme.onSurface
   vars['--sub'] = scheme.onSurfaceVariant
   vars['--accent'] = scheme.primary

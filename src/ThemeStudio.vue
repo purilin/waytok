@@ -1,7 +1,8 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { X, Sun, Laptop, Moon, Check, Image, RefreshCw, FolderOpen, Sparkles } from 'lucide-vue-next'
 import { PRESET_SEEDS } from './theme'
+import { useSlidingIndicator } from './motion'
 
 const theme = defineModel({ required: true })
 const open = defineModel('open', { type: Boolean, default: false })
@@ -13,6 +14,20 @@ const props = defineProps({
 })
 
 const emit = defineEmits(['sync-wallpaper', 'pick-wallpaper'])
+
+const modeSegRef = ref(null)
+const {
+  indicatorStyle: modeIndicatorStyle,
+  sync: syncModeIndicator,
+} = useSlidingIndicator(modeSegRef, 'button.active', 'x')
+
+watch(
+  [() => theme.value?.mode, open],
+  () => {
+    nextTick(() => syncModeIndicator())
+  },
+  { flush: 'post' },
+)
 
 const wallpaperFilename = computed(() => {
   const p = theme.value?.wallpaperPath
@@ -47,14 +62,26 @@ function handleSyncWallpaper() {
             <span class="triad-dot is-secondary"></span>
             <span class="triad-dot is-tertiary"></span>
           </span>
-          <button type="button" class="icon" title="关闭" @click="open = false">
+          <button
+            v-ripple.center
+            type="button"
+            class="icon"
+            title="关闭"
+            @click="open = false"
+          >
             <X />
           </button>
         </div>
       </div>
 
-      <div class="mode-segment" role="group" aria-label="外观模式">
+      <div ref="modeSegRef" class="mode-segment has-indicator" role="group" aria-label="外观模式">
+        <span
+          class="md-seg-indicator is-primary"
+          :style="modeIndicatorStyle"
+          aria-hidden="true"
+        />
         <button
+          v-ripple
           type="button"
           :class="{ active: theme.mode === 'light' }"
           @click="theme.mode = 'light'"
@@ -62,6 +89,7 @@ function handleSyncWallpaper() {
           <Sun />浅色
         </button>
         <button
+          v-ripple
           type="button"
           :class="{ active: theme.mode === 'system' }"
           @click="theme.mode = 'system'"
@@ -69,6 +97,7 @@ function handleSyncWallpaper() {
           <Laptop />跟随
         </button>
         <button
+          v-ripple
           type="button"
           :class="{ active: theme.mode === 'dark' }"
           @click="theme.mode = 'dark'"
@@ -77,7 +106,7 @@ function handleSyncWallpaper() {
         </button>
       </div>
 
-      <!-- Rich Dynamic Wallpaper Studio Card -->
+      <!-- Matte MD3 Dynamic Wallpaper Studio Card -->
       <div class="wallpaper-card">
         <div class="wallpaper-hero" :class="{ 'has-thumb': Boolean(wallpaperThumbnail) }">
           <img
@@ -87,8 +116,6 @@ function handleSyncWallpaper() {
             class="wallpaper-hero-img"
           />
           <div v-else class="wallpaper-hero-ambient" aria-hidden="true">
-            <span class="ambient-orb orb-1"></span>
-            <span class="ambient-orb orb-2"></span>
             <Image class="wallpaper-placeholder-icon" />
           </div>
 
@@ -102,6 +129,7 @@ function handleSyncWallpaper() {
 
         <div class="wallpaper-actions">
           <button
+            v-ripple
             type="button"
             class="tonal sm"
             :disabled="syncingWallpaper"
@@ -111,6 +139,7 @@ function handleSyncWallpaper() {
             {{ syncingWallpaper ? '同步中…' : '同步壁纸' }}
           </button>
           <button
+            v-ripple
             type="button"
             class="outline sm"
             :disabled="syncingWallpaper"
@@ -120,35 +149,44 @@ function handleSyncWallpaper() {
           </button>
         </div>
 
-        <div
-          v-if="theme.wallpaperPalette?.length"
-          class="wallpaper-palette-block"
-        >
-          <span class="palette-caption">壁纸提取色板</span>
-          <div class="wallpaper-palette" role="group" aria-label="壁纸提取色板">
-            <button
-              v-for="hex in theme.wallpaperPalette"
-              :key="hex"
-              type="button"
-              class="wallpaper-chip"
-              :class="{ active: isSeedActive(hex) }"
-              :style="{ backgroundColor: hex }"
-              :title="`应用壁纸色 ${hex}`"
-              :aria-label="`应用壁纸色 ${hex}`"
-              @click="theme.seed = hex"
-            >
-              <Check v-if="isSeedActive(hex)" class="chip-check" />
-            </button>
+        <Transition name="md-panel-fade">
+          <div
+            v-if="theme.wallpaperPalette?.length"
+            class="wallpaper-palette-block"
+          >
+            <span class="palette-caption">壁纸提取色板</span>
+            <div class="wallpaper-palette" role="group" aria-label="壁纸提取色板">
+              <button
+                v-for="hex in theme.wallpaperPalette"
+                :key="hex"
+                v-ripple.center
+                type="button"
+                class="wallpaper-chip"
+                :class="{ active: isSeedActive(hex) }"
+                :style="{ backgroundColor: hex }"
+                :title="`应用壁纸色 ${hex}`"
+                :aria-label="`应用壁纸色 ${hex}`"
+                @click="theme.seed = hex"
+              >
+                <Check v-if="isSeedActive(hex)" class="chip-check" />
+              </button>
+            </div>
           </div>
-        </div>
+        </Transition>
 
-        <small v-if="wallpaperError" class="wallpaper-error">
-          {{ wallpaperError }}
-        </small>
+        <Transition name="md-panel-fade">
+          <small v-if="wallpaperError" class="wallpaper-error">
+            {{ wallpaperError }}
+          </small>
+        </Transition>
 
         <label class="theme-switch">
           <span>启动时跟随桌面壁纸</span>
-          <input type="checkbox" v-model="theme.dynamicFromWallpaper" />
+          <input
+            type="checkbox"
+            class="md-switch"
+            v-model="theme.dynamicFromWallpaper"
+          />
         </label>
       </div>
 
@@ -157,6 +195,7 @@ function handleSyncWallpaper() {
         <button
           v-for="preset in PRESET_SEEDS"
           :key="preset.id"
+          v-ripple
           type="button"
           class="swatch"
           :class="{ active: isSeedActive(preset.hex) }"
@@ -179,7 +218,11 @@ function handleSyncWallpaper() {
 
       <label class="theme-switch">
         <span>从预览画面自动取色</span>
-        <input type="checkbox" v-model="theme.dynamicFromPreview" />
+        <input
+          type="checkbox"
+          class="md-switch"
+          v-model="theme.dynamicFromPreview"
+        />
       </label>
     </div>
   </Transition>
@@ -189,7 +232,7 @@ function handleSyncWallpaper() {
 .studio-heading {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
 }
 
 .studio-spark {
@@ -205,17 +248,16 @@ function handleSyncWallpaper() {
 .triad-dots {
   display: inline-flex;
   align-items: center;
-  padding: 3px 6px;
-  border-radius: var(--md-shape-full, 9999px);
+  padding: 4px 7px;
+  border-radius: var(--md-shape-full);
   background: var(--md-surface-container);
-  border: 1px solid var(--hairline, rgba(23, 23, 27, 0.085));
 }
 
 .triad-dot {
   width: 10px;
   height: 10px;
   border-radius: 50%;
-  border: 1.5px solid var(--md-surface-container-high);
+  border: 1.5px solid var(--md-surface-container);
   margin-left: -3px;
 }
 
@@ -238,21 +280,18 @@ function handleSyncWallpaper() {
 .wallpaper-card {
   display: flex;
   flex-direction: column;
-  gap: 9px;
-  padding: 10px;
-  border-radius: 16px;
-  background: var(--md-hero-glow, none), var(--md-surface-container);
-  border: 1px solid color-mix(in srgb, var(--md-outline-variant) 70%, transparent);
-  box-shadow: inset 0 1px 0 var(--md-specular-rim, rgba(255, 255, 255, 0.35));
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--md-shape-lg);
+  background: var(--md-surface-container);
 }
 
 .wallpaper-hero {
   position: relative;
-  height: 78px;
-  border-radius: 11px;
+  height: 80px;
+  border-radius: var(--md-shape-md);
   overflow: hidden;
   background: var(--md-surface-container-highest);
-  border: 1px solid var(--hairline, rgba(23, 23, 27, 0.085));
 }
 
 .wallpaper-hero-img {
@@ -268,44 +307,14 @@ function handleSyncWallpaper() {
   height: 100%;
   display: grid;
   place-items: center;
-  background: linear-gradient(
-    135deg,
-    var(--md-primary-container) 0%,
-    var(--md-surface-container-high) 52%,
-    var(--md-tertiary-container) 100%
-  );
-}
-
-.ambient-orb {
-  position: absolute;
-  border-radius: 50%;
-  filter: blur(14px);
-  opacity: 0.65;
-  pointer-events: none;
-}
-
-.orb-1 {
-  width: 68px;
-  height: 68px;
-  top: -18px;
-  left: -10px;
-  background: var(--md-primary);
-}
-
-.orb-2 {
-  width: 60px;
-  height: 60px;
-  right: -12px;
-  bottom: -16px;
-  background: var(--md-tertiary);
+  background: var(--md-primary-container);
 }
 
 .wallpaper-placeholder-icon {
-  position: relative;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   color: var(--md-on-primary-container);
-  opacity: 0.78;
+  opacity: 0.72;
 }
 
 .wallpaper-hero-overlay {
@@ -315,18 +324,18 @@ function handleSyncWallpaper() {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 5px 8px;
-  background: linear-gradient(to top, rgba(10, 14, 16, 0.72), rgba(10, 14, 16, 0.12) 72%, transparent);
+  padding: 6px 8px;
+  background: linear-gradient(to top, rgba(12, 16, 15, 0.76), rgba(12, 16, 15, 0.14) 76%, transparent);
   color: #f4f7f6;
 }
 
 .wallpaper-source-pill {
-  padding: 1px 7px;
-  border-radius: var(--md-shape-full, 9999px);
-  background: rgba(255, 255, 255, 0.18);
-  backdrop-filter: blur(8px);
+  padding: 2px 8px;
+  border-radius: var(--md-shape-full);
+  background: rgba(18, 24, 22, 0.72);
+  color: #ffffff;
+  font: var(--md-type-label-sm);
   font-size: 10.5px;
-  font-weight: 640;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -343,18 +352,17 @@ function handleSyncWallpaper() {
 .wallpaper-actions {
   display: grid;
   grid-template-columns: 1fr auto;
-  gap: 6px;
+  gap: 8px;
 }
 
 .wallpaper-palette-block {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
 }
 
 .palette-caption {
-  font-size: 11px;
-  font-weight: 600;
+  font: var(--md-type-label-sm);
   color: var(--md-on-surface-variant);
 }
 
@@ -362,52 +370,57 @@ function handleSyncWallpaper() {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 7px;
 }
 
 .wallpaper-chip {
-  width: 26px;
-  height: 26px;
-  min-height: 26px;
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
   padding: 0;
   border-radius: 50%;
-  border: 2px solid rgba(255, 255, 255, 0.35);
+  border: 2px solid color-mix(in srgb, var(--md-surface-container) 75%, transparent);
   box-shadow: var(--md-elev-1);
   color: #ffffff;
-  transition: transform 180ms var(--md-spring-spatial, ease), border-radius 240ms var(--md-spring-spatial, ease);
+  transition:
+    transform var(--md-dur-short4) var(--md-spring-expressive),
+    border-radius var(--md-dur-medium1) var(--md-spring-spatial),
+    box-shadow var(--md-dur-short3) var(--md-ease-standard);
 }
 
 .wallpaper-chip:enabled:hover {
-  transform: scale(1.14);
+  transform: scale(1.12);
 }
 
 .wallpaper-chip.active {
-  border-radius: 9px;
+  border-radius: var(--md-shape-sm);
   border-color: var(--md-on-surface);
-  transform: scale(1.08);
+  transform: scale(1.06);
   box-shadow: 0 0 0 2px var(--md-surface-container), var(--md-elev-2);
 }
 
 .chip-check {
   width: 13px;
   height: 13px;
-  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.5));
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45));
 }
 
 .wallpaper-error {
-  padding: 5px 8px;
-  border-radius: 8px;
+  padding: 6px 10px;
+  border-radius: var(--md-shape-sm);
   background: var(--md-error-container);
   color: var(--md-on-error-container);
-  font-size: 11.5px;
+  font: var(--md-type-body-sm);
   line-height: 1.4;
 }
 
 .custom-label {
-  font-size: 12.5px;
+  font: var(--md-type-label-md);
+  color: var(--md-on-surface);
 }
 
 .custom-hex {
   font-size: 12px;
+  color: var(--md-on-surface-variant);
 }
 </style>

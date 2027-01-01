@@ -464,11 +464,7 @@ impl Runner {
         check(stop)?;
         session.verify()?;
         let detectors = compile_detectors(&t)?;
-        let mouse = if t.uses_mouse() {
-            Some(Mouse::open(&t.display, stop)?)
-        } else {
-            None
-        };
+        let mouse = Mouse::open_for_task(&t.display, t.uses_mouse(), t.uses_keyboard(), stop)?;
         self.state.lock().unwrap().phase = "等待启动".into();
         wait(t.delay, stop)?;
 

@@ -39,7 +39,7 @@ waytok.homeManagerModules.default
 
 ## 先试一次
 
-1. 选择目标会话。应用扫描 `$XDG_RUNTIME_DIR/wayland-*` 套接字，优先列出在线会话，同组内当前会话排在最前。新开嵌套会话后点刷新。
+1. 选择目标会话。应用扫描 `$XDG_RUNTIME_DIR/wayland-*` 与 `gamescope-*` 套接字，优先列出在线会话，同组内当前会话排在最前。新开嵌套会话后点刷新。
 2. 选择固定位置，点「画面选点」。如果目标被遮住，勾选延迟截图，点击后在 3 秒内切到目标窗口，回到 Waytok 在截图上选点。
 3. 先把鼠标改成「仅移动」，执行次数保持 1。点「试检测」核对命中点和各步编号。鼠标偏移后的目标会单独标注，越界会显示对应步骤。试检测不会发送任何动作。
 4. 点击「运行」会先保存。默认留 3 秒切换焦点。第一次移动正确后，再改为单击、双击或增加其他动作。用上下箭头调整顺序。运行时可以切换、编辑、保存任务。当前任务使用启动时的设置，修改下次生效。
@@ -120,14 +120,14 @@ waytok-cli run "完成后确认"
 
 ## Wayland 兼容性
 
-需要用户会话允许截图和对应的输入协议。已覆盖无头 Sway。不同合成器、权限策略、显示器布局会影响功能，建议先试检测和仅移动。
+需要用户会话允许截图和对应的输入协议。已覆盖无头 Sway 与 Gamescope（`gamescope-*`）。不同合成器、权限策略、显示器布局会影响功能，建议先试检测和仅移动。
 
 | 能力 | 依赖 |
 | --- | --- |
 | 会话探测 | Rust 直接读取 Wayland 注册表，需要 Linux 的 /proc/self/fd |
-| 每轮截图（包括固定点） | grim -s 1，需要合成器支持该版本 grim 的截图协议 |
-| 鼠标 | zwlr_virtual_pointer_manager_v1，由 Rust 直连目标套接字 |
-| 组合键、文本 | wtype 与 zwp_virtual_keyboard_manager_v1 |
+| 每轮截图（包括固定点） | grim -s 1（标准 Wayland），或 gamescope_control v3+（Gamescope） |
+| 鼠标 | zwlr_virtual_pointer_manager_v1（标准 Wayland）或 libei/EIS `gamescope-*-ei`（Gamescope），由 Rust 直连目标套接字 |
+| 组合键、文本 | wtype 与 zwp_virtual_keyboard_manager_v1，或 Gamescope EIS（非 ASCII 文本经 gamescope_input_method） |
 | 模型推理 | ONNX Runtime 动态库，Nix 包和开发壳已设置 ORT_DYLIB_PATH |
 
 GNOME、KDE 等环境可能缺少所需协议。不会自动退回全局设备注入。显示器之间的空白区域、分数缩放或布局变化可能导致坐标偏差。用 `waytok-cli sessions` 检查协议。任务会在每轮截图和每步动作前核对会话套接字，发现会话断开或同名套接字被替换时停止。切换会话不会迁移 Waytok 窗口。

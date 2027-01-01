@@ -181,21 +181,33 @@ onUnmounted(() => {
   <div class="key-recorder">
     <!-- Live Keycap Visualization Stage -->
     <div class="keycap-stage" :class="{ 'is-recording': recording }" aria-live="polite">
-      <template v-if="recording">
-        <kbd class="keycap keycap-listening">
-          <Circle class="mini-icon record-dot" />按下任意键或组合键…
-        </kbd>
-        <small class="keycap-sub">单按 Esc 取消</small>
-      </template>
-      <template v-else-if="keycapParts.length">
-        <template v-for="(part, idx) in keycapParts" :key="`${part.raw}-${idx}`">
-          <span v-if="idx > 0" class="keycap-plus" aria-hidden="true">+</span>
-          <kbd class="keycap mono" :class="part.isMod ? 'is-mod' : 'is-main'">
-            {{ part.label }}
+      <Transition name="md-panel-fade" mode="out-in">
+        <div v-if="recording" key="recording" class="keycap-listening-row">
+          <kbd class="keycap keycap-listening">
+            <Circle class="mini-icon record-dot" />按下任意键或组合键…
           </kbd>
-        </template>
-      </template>
-      <small v-else class="keycap-sub">输入键名或点击右侧按钮录制</small>
+          <small class="keycap-sub">单按 Esc 取消</small>
+        </div>
+        <TransitionGroup
+          v-else-if="keycapParts.length"
+          key="caps"
+          name="keycap-pop"
+          tag="div"
+          class="keycap-list"
+        >
+          <span
+            v-for="(part, idx) in keycapParts"
+            :key="`${part.raw}-${idx}`"
+            class="keycap-token"
+          >
+            <span v-if="idx > 0" class="keycap-plus" aria-hidden="true">+</span>
+            <kbd class="keycap mono" :class="part.isMod ? 'is-mod' : 'is-main'">
+              {{ part.label }}
+            </kbd>
+          </span>
+        </TransitionGroup>
+        <small v-else key="empty" class="keycap-sub">输入键名或点击右侧按钮录制</small>
+      </Transition>
     </div>
 
     <!-- Editable Chord Input + Record Toggle -->
@@ -208,9 +220,10 @@ onUnmounted(() => {
         :disabled="disabled"
       />
       <button
+        v-ripple
         type="button"
         class="key-record-btn"
-        :class="recording ? 'danger sm' : 'tonal sm'"
+        :class="recording ? 'danger sm is-recording' : 'tonal sm'"
         :aria-pressed="recording"
         :disabled="disabled"
         @click="toggleRecording"
@@ -226,6 +239,7 @@ onUnmounted(() => {
       <button
         v-for="item in QUICK_KEYS"
         :key="item.key"
+        v-ripple
         type="button"
         class="key-chip mono"
         :class="{ active: chord === item.key }"
@@ -247,21 +261,47 @@ onUnmounted(() => {
 }
 
 .keycap-stage {
+  position: relative;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  min-height: 44px;
+  min-height: 46px;
   padding: 8px 12px;
-  border-radius: 14px;
-  background: var(--md-hero-glow, none), var(--md-surface-container-low, var(--soft));
-  border: 1px solid color-mix(in srgb, var(--md-outline-variant) 65%, transparent);
-  transition: border-color 200ms ease, box-shadow 200ms ease;
+  border-radius: var(--md-shape-md);
+  background: var(--md-field-surface);
+  border: 1.5px solid transparent;
+  transition:
+    border-color var(--md-dur-short4) var(--md-ease-standard),
+    background-color var(--md-dur-short4) var(--md-ease-standard),
+    box-shadow var(--md-dur-short4) var(--md-ease-standard);
 }
 
 .keycap-stage.is-recording {
   border-color: var(--md-error);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-error) 16%, transparent);
+  background: color-mix(in srgb, var(--md-error-container) 34%, var(--md-field-surface));
+  animation: md-record-ring 1.5s var(--md-ease-standard) infinite;
+}
+
+.keycap-listening-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  flex-wrap: wrap;
+}
+
+.keycap-list {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.keycap-token {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .keycap {
@@ -269,46 +309,41 @@ onUnmounted(() => {
   align-items: center;
   gap: 5px;
   padding: 4px 10px;
-  border-radius: 9px;
-  font-size: 12px;
-  font-weight: 660;
+  border-radius: var(--md-shape-sm);
+  font: var(--md-type-label-md);
+  font-family: var(--md-font-mono);
   line-height: 1.3;
   letter-spacing: 0.01em;
-  border: 1px solid color-mix(in srgb, var(--md-outline-variant) 80%, transparent);
-  box-shadow:
-    inset 0 1px 0 var(--md-specular-rim, rgba(255, 255, 255, 0.5)),
-    0 2px 0 color-mix(in srgb, var(--md-outline) 42%, transparent);
+  box-shadow: 0 2px 0 color-mix(in srgb, var(--md-outline) 36%, transparent);
 }
 
 .keycap.is-mod {
   background: var(--md-secondary-container);
   color: var(--md-on-secondary-container);
-  border-color: color-mix(in srgb, var(--md-secondary) 36%, transparent);
 }
 
 .keycap.is-main {
   background: var(--md-primary-container);
   color: var(--md-on-primary-container);
-  border-color: color-mix(in srgb, var(--md-primary) 42%, transparent);
 }
 
 .keycap-listening {
   background: var(--md-error-container);
   color: var(--md-on-error-container);
-  border-color: color-mix(in srgb, var(--md-error) 45%, transparent);
   font-family: var(--md-font-sans);
+  box-shadow: none;
 }
 
 .keycap-plus {
   font-size: 12px;
   font-weight: 700;
   color: var(--md-on-surface-variant);
-  opacity: 0.7;
+  opacity: 0.72;
 }
 
 .keycap-sub {
   margin-left: auto;
-  font-size: 11.5px;
+  font: var(--md-type-body-sm);
   color: var(--md-on-surface-variant);
 }
 
@@ -328,9 +363,12 @@ onUnmounted(() => {
   flex-shrink: 0;
   white-space: nowrap;
   min-height: 40px;
-  padding: 0 13px;
-  font-size: 12.5px;
-  font-weight: 600;
+  padding: 0 14px;
+  font: var(--md-type-label-md);
+}
+
+.key-record-btn.is-recording {
+  animation: md-record-ring 1.5s var(--md-ease-standard) infinite;
 }
 
 .record-dot {
@@ -342,36 +380,43 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 6px;
 }
 
 .key-chip {
-  min-height: 27px;
-  padding: 0 9px;
-  font-size: 11.5px;
-  font-weight: 580;
+  min-height: 28px;
+  padding: 0 10px;
+  font: var(--md-type-label-sm);
+  font-family: var(--md-font-mono);
   gap: 4px;
-  border-radius: 9px;
-  background: var(--md-surface-container);
+  border-radius: var(--md-shape-sm);
+  background: var(--md-field-surface);
   color: var(--md-on-surface-variant);
-  border: 1px solid var(--hairline, transparent);
   box-shadow: 0 1px 0 color-mix(in srgb, var(--md-outline-variant) 75%, transparent);
 }
 
 .key-chip:enabled:hover {
   color: var(--md-on-surface);
-  background: var(--md-surface-container-high);
   transform: translateY(-1px);
 }
 
 .key-chip.active {
   background: var(--md-primary-container);
   color: var(--md-on-primary-container);
-  border-color: color-mix(in srgb, var(--md-primary) 36%, transparent);
+  box-shadow: none;
 }
 
 .chip-glyph {
-  opacity: 0.68;
+  opacity: 0.7;
   font-size: 11px;
+}
+
+@keyframes md-record-ring {
+  0%, 100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--md-error) 36%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--md-error) 0%, transparent);
+  }
 }
 </style>
