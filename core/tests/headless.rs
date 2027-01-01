@@ -1,7 +1,7 @@
 use std::{thread::sleep, time::Duration};
 use waytok_core::{
     desktop,
-    model::{Action, Button, Task, Trigger},
+    model::{Action, Button, MouseTarget, Task, Trigger},
     runner::Runner,
 };
 
@@ -24,8 +24,10 @@ fn isolated_sessions() {
             actions: vec![
                 Action::Mouse {
                     button: Button::Left,
+                    target: MouseTarget::Hit,
                     dx: 0,
                     dy: 0,
+                    hold: 0,
                 },
                 Action::Key {
                     chord: "Return".into(),

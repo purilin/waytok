@@ -11,6 +11,8 @@ import {
   Focus,
   ScanSearch,
   X,
+  FileImage,
+  Cpu,
 } from 'lucide-vue-next'
 import { trigger, triggers, templateModes } from './tasks'
 
@@ -32,8 +34,32 @@ const icons = {
 }
 
 const REGION_KINDS = new Set(['color', 'template', 'yolo'])
+const THRESHOLD_PRESETS = [75, 85, 95]
+const YOLO_SIZES = [320, 640, 1280]
 
 const supportsRegion = computed(() => REGION_KINDS.has(t.value?.kind))
+
+const fileBasename = computed(() => {
+  const p = t.value?.path
+  if (!p || typeof p !== 'string') return ''
+  const parts = p.trim().split(/[\\/]/)
+  return parts[parts.length - 1] || p.trim()
+})
+
+const tolerancePercent = computed(() => {
+  const tol = Number(t.value?.tolerance ?? 10)
+  return Math.max(4, Math.min(100, Math.round((tol / 80) * 100)))
+})
+
+const thresholdPercent = computed(() => {
+  const th = Number(t.value?.threshold ?? 85)
+  return Math.max(0, Math.min(100, Math.round(th)))
+})
+
+const confidencePercent = computed(() => {
+  const conf = Number(t.value?.confidence ?? 60)
+  return Math.max(0, Math.min(100, Math.round(conf)))
+})
 
 function switchKind(kind) {
   if (!t.value || t.value.kind === kind || props.disabled) return
@@ -81,41 +107,24 @@ function openPreview(mode) {
         v-for="(label, kind) in triggers"
         :key="kind"
         type="button"
-        :class="{ chosen: t.kind === kind }"
+        class="trigger-tile"
+        :class="[`kind-${kind}`, { chosen: t.kind === kind }]"
         :disabled="disabled"
         @click="switchKind(kind)"
       >
-        <component :is="icons[kind]" />
+        <span class="trigger-tile-icon" aria-hidden="true">
+          <component :is="icons[kind]" />
+        </span>
         <span>{{ label }}</span>
       </button>
     </div>
 
     <template v-if="t.kind === 'point'">
-      <div class="row">
-        <label>
-          横坐标 X
-          <input
-            type="number"
-            required
-            min="0"
-            max="4294967295"
-            v-model.number="t.x"
-            :disabled="disabled"
-          />
-        </label>
-        <label>
-          纵坐标 Y
-          <input
-            type="number"
-            required
-            min="0"
-            max="4294967295"
-            v-model.number="t.y"
-            :disabled="disabled"
-          />
-        </label>
-      </div>
-      <div class="roi-bar">
+      <div class="trigger-readout-strip">
+        <span class="readout-pill mono">
+          <Crosshair class="mini-icon" />({{ t.x ?? 0 }}, {{ t.y ?? 0 }})
+        </span>
+        <div class="spacer"></div>
         <button
           type="button"
           class="tonal sm"
@@ -133,48 +142,100 @@ function openPreview(mode) {
           <ScanSearch />预览检测
         </button>
       </div>
+      <div class="row">
+        <label>
+          横坐标 X
+          <input
+            type="number"
+            required
+            min="0"
+            max="4294967295"
+            class="mono"
+            v-model.number="t.x"
+            :disabled="disabled"
+          />
+        </label>
+        <label>
+          纵坐标 Y
+          <input
+            type="number"
+            required
+            min="0"
+            max="4294967295"
+            class="mono"
+            v-model.number="t.y"
+            :disabled="disabled"
+          />
+        </label>
+      </div>
     </template>
 
     <template v-else-if="t.kind === 'color'">
-      <div class="row align">
-        <label>
-          目标颜色
-          <div class="color-input-wrap">
-            <input type="color" v-model="t.hex" :disabled="disabled" />
-            <input
-              type="text"
-              required
-              pattern="#[0-9a-fA-F]{6}"
-              maxlength="7"
-              class="mono"
-              v-model="t.hex"
-              :disabled="disabled"
-              aria-label="十六进制颜色值"
-            />
-          </div>
+      <div class="color-hero-card">
+        <label class="color-swatch-well" title="点击选择目标颜色">
+          <span class="color-swatch-preview" :style="{ backgroundColor: t.hex || '#1c8063' }"></span>
+          <input type="color" v-model="t.hex" :disabled="disabled" aria-label="拾取颜色" />
         </label>
+        <div class="color-hero-meta">
+          <span class="color-hero-label">目标颜色</span>
+          <input
+            type="text"
+            required
+            pattern="#[0-9a-fA-F]{6}"
+            maxlength="7"
+            class="mono color-hex-input"
+            v-model="t.hex"
+            :disabled="disabled"
+            aria-label="十六进制颜色值"
+          />
+        </div>
         <button
           type="button"
-          class="tonal"
+          class="tonal sm"
           :disabled="disabled"
           @click="openPreview('pick')"
         >
           <Pipette />画面取色
         </button>
       </div>
-      <label>
-        颜色容差 · ±{{ t.tolerance }}
+
+      <div class="gauge-field">
+        <div class="gauge-head">
+          <span>颜色容差</span>
+          <span class="mono gauge-val">±{{ t.tolerance }}</span>
+        </div>
         <input
           type="range"
           min="0"
           max="80"
           v-model.number="t.tolerance"
           :disabled="disabled"
+          aria-label="颜色容差"
         />
-      </label>
+        <div class="mini-meter" aria-hidden="true">
+          <div class="mini-meter-fill is-secondary" :style="{ width: `${tolerancePercent}%` }"></div>
+        </div>
+      </div>
     </template>
 
     <template v-else-if="t.kind === 'template'">
+      <div v-if="fileBasename" class="trigger-readout-strip">
+        <span class="readout-pill" :title="t.path">
+          <FileImage class="mini-icon" />
+          <span class="readout-file mono">{{ fileBasename }}</span>
+        </span>
+        <span class="readout-pill is-accent mono">{{ t.threshold ?? 85 }}%</span>
+        <div class="spacer"></div>
+        <button
+          type="button"
+          class="tonal sm"
+          :disabled="disabled"
+          @click="openPreview('crop')"
+        >
+          <Crop />框选模板
+        </button>
+      </div>
+
       <label>
         模板图片
         <div class="line">
@@ -212,6 +273,7 @@ function openPreview(mode) {
           </button>
         </div>
         <button
+          v-if="!fileBasename"
           type="button"
           class="tonal sm"
           :disabled="disabled"
@@ -222,30 +284,65 @@ function openPreview(mode) {
       </div>
 
       <div class="row">
-        <label>
-          最低相似度 · {{ t.threshold ?? 85 }}%
+        <div class="gauge-field">
+          <div class="gauge-head">
+            <span>最低相似度</span>
+            <div class="quick-mini-chips" role="group" aria-label="相似度预设">
+              <button
+                v-for="p in THRESHOLD_PRESETS"
+                :key="p"
+                type="button"
+                class="mini-chip mono"
+                :class="{ active: (t.threshold ?? 85) === p }"
+                :disabled="disabled"
+                @click="t.threshold = p"
+              >
+                {{ p }}%
+              </button>
+            </div>
+          </div>
           <input
             type="range"
             min="50"
             max="100"
             v-model.number="t.threshold"
             :disabled="disabled"
+            aria-label="最低相似度"
           />
-        </label>
-        <label>
-          颜色容差 · ±{{ t.tolerance ?? 12 }}
+          <div class="mini-meter" aria-hidden="true">
+            <div class="mini-meter-fill" :style="{ width: `${thresholdPercent}%` }"></div>
+          </div>
+        </div>
+
+        <div class="gauge-field">
+          <div class="gauge-head">
+            <span>颜色容差</span>
+            <span class="mono gauge-val">±{{ t.tolerance ?? 12 }}</span>
+          </div>
           <input
             type="range"
             min="0"
             max="80"
             v-model.number="t.tolerance"
             :disabled="disabled"
+            aria-label="颜色容差"
           />
-        </label>
+          <div class="mini-meter" aria-hidden="true">
+            <div class="mini-meter-fill is-secondary" :style="{ width: `${tolerancePercent}%` }"></div>
+          </div>
+        </div>
       </div>
     </template>
 
     <template v-else-if="t.kind === 'yolo'">
+      <div v-if="fileBasename" class="trigger-readout-strip">
+        <span class="readout-pill" :title="t.path">
+          <Cpu class="mini-icon" />
+          <span class="readout-file mono">{{ fileBasename }}</span>
+        </span>
+        <span class="readout-pill is-accent mono">{{ t.size }}px</span>
+      </div>
+
       <label>
         检测模型
         <div class="line">
@@ -268,18 +365,27 @@ function openPreview(mode) {
           </button>
         </div>
       </label>
-      <label>
-        最低置信度 · {{ t.confidence }}%
+
+      <div class="gauge-field">
+        <div class="gauge-head">
+          <span>最低置信度</span>
+          <span class="mono gauge-val">{{ t.confidence }}%</span>
+        </div>
         <input
           type="range"
           min="1"
           max="100"
           v-model.number="t.confidence"
           :disabled="disabled"
+          aria-label="最低置信度"
         />
-      </label>
+        <div class="mini-meter" aria-hidden="true">
+          <div class="mini-meter-fill is-tertiary" :style="{ width: `${confidencePercent}%` }"></div>
+        </div>
+      </div>
+
       <details>
-        <summary>模型选项</summary>
+        <summary>模型选项 · 输入 {{ t.size }}px</summary>
         <div class="row">
           <label>
             类别编号
@@ -287,6 +393,7 @@ function openPreview(mode) {
               type="number"
               min="0"
               placeholder="全部"
+              class="mono"
               :value="t.class"
               :disabled="disabled"
               @input="t.class = $event.target.value === '' ? null : $event.target.valueAsNumber"
@@ -299,10 +406,24 @@ function openPreview(mode) {
               min="160"
               max="1536"
               required
+              class="mono"
               v-model.number="t.size"
               :disabled="disabled"
             />
           </label>
+        </div>
+        <div class="quick-mini-chips" style="margin-top: 8px;" role="group" aria-label="输入尺寸预设">
+          <button
+            v-for="sz in YOLO_SIZES"
+            :key="sz"
+            type="button"
+            class="mini-chip mono"
+            :class="{ active: t.size === sz }"
+            :disabled="disabled"
+            @click="t.size = sz"
+          >
+            {{ sz }}
+          </button>
         </div>
       </details>
     </template>

@@ -1,5 +1,5 @@
 use crate::{
-    model::{Action, Button, key_args, valid_display as valid},
+    model::{Action, Button, MouseTarget, key_args, valid_display as valid},
     vision::Hit,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -327,15 +327,16 @@ impl Mouse {
     fn send(
         &self,
         button: Button,
-        x: u32,
-        y: u32,
-        (w, h): (u32, u32),
+        position: Option<(u32, u32, (u32, u32))>,
+        hold_ms: u64,
         stop: &AtomicBool,
     ) -> Result<()> {
         let p = &self.pointer;
-        p.motion_absolute(now(), x, y, w, h);
-        p.frame();
-        sync(&self.connection, stop)?;
+        if let Some((x, y, (w, h))) = position {
+            p.motion_absolute(now(), x, y, w, h);
+            p.frame();
+            sync(&self.connection, stop)?;
+        }
         let code = match button {
             Button::Left | Button::Double => 272,
             Button::Right => 273,
@@ -344,11 +345,16 @@ impl Mouse {
         };
         for i in 0..=u8::from(matches!(button, Button::Double)) {
             if i > 0 {
-                wait(80, stop)?
+                wait(80, stop)?;
             }
             check(stop)?;
             p.button(now(), code, ButtonState::Pressed);
             p.frame();
+            if hold_ms > 0 {
+                sync(&self.connection, stop)?;
+                wait(hold_ms, stop)?;
+                check(stop)?;
+            }
             p.button(now(), code, ButtonState::Released);
             p.frame();
             sync(&self.connection, stop)?;
@@ -429,17 +435,35 @@ pub fn perform(
     display: &str,
     mouse: Option<&Mouse>,
     a: &Action,
-    hit: Hit,
+    hit: Option<Hit>,
     size: (u32, u32),
     stop: &AtomicBool,
 ) -> Result<()> {
     check(stop)?;
     match a {
-        Action::Mouse { button, dx, dy } => {
-            let (x, y) = target(hit, *dx, *dy, size)?;
+        Action::Mouse {
+            button,
+            target: mode,
+            dx,
+            dy,
+            hold,
+        } => {
+            let position = match mode {
+                MouseTarget::Current => None,
+                MouseTarget::Hit => {
+                    if let Some(h) = hit {
+                        let (x, y) = target(h, *dx, *dy, size)?;
+                        Some((x, y, size))
+                    } else if *dx == 0 && *dy == 0 && !matches!(button, Button::Move) {
+                        None
+                    } else {
+                        bail!("当前步骤前尚无命中位置，请切换为「原地点击」或先添加检测触发块");
+                    }
+                }
+            };
             mouse
                 .context("未连接虚拟鼠标")?
-                .send(*button, x, y, size, stop)
+                .send(*button, position, *hold, stop)
         }
         Action::Wait { ms } => wait(*ms, stop),
         Action::Key { chord } => {
@@ -455,8 +479,8 @@ pub fn perform(
         Action::Command { script } => {
             let mut c = command(display, "sh");
             c.args(["-c", script])
-                .env("WAYTOK_X", hit.x.to_string())
-                .env("WAYTOK_Y", hit.y.to_string());
+                .env("WAYTOK_X", hit.map_or(0, |h| h.x).to_string())
+                .env("WAYTOK_Y", hit.map_or(0, |h| h.y).to_string());
             run(c, stop)
         }
         Action::IfDetected { .. } | Action::WaitUntil { .. } | Action::Repeat { .. } => {
@@ -575,5 +599,68 @@ mod tests {
         );
         assert!(key_args("alt+").is_err());
         assert!(!valid("wayland-../bad"));
+    }
+
+    #[test]
+    fn perform_handles_missing_hit_and_command_env() {
+        let stop = AtomicBool::new(false);
+
+        // Hit mode with non-zero offset and no upstream hit errors before requiring mouse.
+        let offset_click = Action::Mouse {
+            button: Button::Left,
+            target: MouseTarget::Hit,
+            dx: 10,
+            dy: 0,
+            hold: 0,
+        };
+        let err = perform("wayland-0", None, &offset_click, None, (0, 0), &stop)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("当前步骤前尚无命中位置"), "{err}");
+
+        // Hit mode with Move and no upstream hit also errors.
+        let move_only = Action::Mouse {
+            button: Button::Move,
+            target: MouseTarget::Hit,
+            dx: 0,
+            dy: 0,
+            hold: 0,
+        };
+        let err = perform("wayland-0", None, &move_only, None, (0, 0), &stop)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("当前步骤前尚无命中位置"), "{err}");
+
+        // Hit mode with dx=0, dy=0 and non-Move gracefully falls back to in-place click (reaches mouse check).
+        let zero_offset_click = Action::Mouse {
+            button: Button::Left,
+            target: MouseTarget::Hit,
+            dx: 0,
+            dy: 0,
+            hold: 0,
+        };
+        let err = perform("wayland-0", None, &zero_offset_click, None, (0, 0), &stop)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("未连接虚拟鼠标"), "{err}");
+
+        // Current mode does not need hit or frame size (reaches mouse check directly).
+        let in_place = Action::Mouse {
+            button: Button::Left,
+            target: MouseTarget::Current,
+            dx: 999,
+            dy: 999,
+            hold: 50,
+        };
+        let err = perform("wayland-0", None, &in_place, None, (0, 0), &stop)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("未连接虚拟鼠标"), "{err}");
+
+        // Command with hit=None passes WAYTOK_X=0 and WAYTOK_Y=0.
+        let cmd = Action::Command {
+            script: "test \"$WAYTOK_X:$WAYTOK_Y\" = 0:0".into(),
+        };
+        perform("wayland-0", None, &cmd, None, (0, 0), &stop).unwrap();
     }
 }

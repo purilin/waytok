@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import {
@@ -16,6 +16,7 @@ import {
   Sparkles,
   Square,
   SlidersHorizontal,
+  Timer,
 } from 'lucide-vue-next'
 import {
   collectTriggers,
@@ -62,6 +63,7 @@ const draftBox = ref(null)
 const cropError = ref('')
 
 let autoTimer = null
+let debounceTimer = null
 let sampleCanvas = null
 let sampleCtx = null
 
@@ -97,6 +99,7 @@ watch(
     if (nextId !== props.selectedTriggerId) {
       emit('update:selectedTriggerId', nextId)
     }
+    clearTimeout(debounceTimer)
     normalizeModeForTrigger()
   },
   { immediate: true },
@@ -105,7 +108,31 @@ watch(
 watch(
   () => activeTrigger.value?.kind,
   () => {
+    clearTimeout(debounceTimer)
     normalizeModeForTrigger()
+  },
+)
+
+// Debounced live re-detect when tuning trigger parameters on a cached frame
+watch(
+  () => {
+    const t = activeTrigger.value
+    if (!t) return null
+    return [t.threshold, t.tolerance, t.mode, t.confidence, t.hex, t.x, t.y]
+  },
+  (next, prev) => {
+    if (!next || !prev) return
+    if (!frame.value || drag.value || mode.value === 'crop') return
+    if (!canDetectTrigger(activeTrigger.value)) return
+    const changed = next.some((v, idx) => v !== prev[idx])
+    if (!changed) return
+
+    clearTimeout(debounceTimer)
+    debounceTimer = setTimeout(() => {
+      if (!frame.value || detecting.value || drag.value) return
+      if (!canDetectTrigger(activeTrigger.value)) return
+      runInspect({ reuseFrame: true, skipTrigger: false, silent: true })
+    }, 220)
   },
 )
 
@@ -135,9 +162,23 @@ watch(autoRefresh, (enabled) => {
   }, 1500)
 })
 
+function onWindowKeydown(e) {
+  if (e.key === 'Escape' && mode.value !== 'detect') {
+    e.stopPropagation()
+    setMode('detect')
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onWindowKeydown, true)
+})
+
 onUnmounted(() => {
   clearInterval(autoTimer)
+  clearTimeout(debounceTimer)
   autoTimer = null
+  debounceTimer = null
+  window.removeEventListener('keydown', onWindowKeydown, true)
 })
 
 function normalizeModeForTrigger() {
@@ -202,6 +243,7 @@ async function runInspect({
   skipTrigger = false,
   silent = false,
 } = {}) {
+  clearTimeout(debounceTimer)
   if (detecting.value) return
   if (!reuseFrame && !imagePath && !props.display) {
     emit('error', '请先选择可用的目标会话，或打开本地图片测试')
@@ -243,7 +285,7 @@ async function runInspect({
     }
   } catch (err) {
     if (autoRefresh.value) autoRefresh.value = false
-    emit('error', err)
+    if (!silent) emit('error', err)
   } finally {
     countdown.value = 0
     detecting.value = false
@@ -509,14 +551,14 @@ const sourceLabel = computed(() => {
 })
 
 const modeHint = computed(() => {
-  if (mode.value === 'roi') return '在画面上拖动框选检测区域，松手后立即生效并重新检测'
-  if (mode.value === 'crop') return '在画面上拖动框选模板图片，松手后点击保存'
+  if (mode.value === 'roi') return '在画面上拖动框选检测区域，松手后立即生效并重新检测（Esc 取消）'
+  if (mode.value === 'crop') return '在画面上拖动框选模板图片，松手后点击保存（Esc 取消）'
   if (mode.value === 'pick') {
     return activeTrigger.value?.kind === 'color'
-      ? '点击画面任意像素提取目标颜色'
-      : '点击画面任意位置设置固定坐标'
+      ? '点击画面任意像素提取目标颜色（Esc 取消）'
+      : '点击画面任意位置设置固定坐标（Esc 取消）'
   }
-  return '可随时切换工具、调参并点击「重新检测」即时验证'
+  return '调整下方参数会自动实时复检当前画面，或随时切换画布工具标定'
 })
 
 function applyPalette(palette) {
@@ -591,6 +633,19 @@ defineExpose({
         >
           <Camera />{{ countdown ? `${countdown}s…` : detecting ? '读取中…' : '截取画面' }}
         </button>
+
+        <button
+          type="button"
+          class="delay-chip-btn"
+          :class="waitForSwitch ? 'tonal' : 'outline'"
+          :aria-pressed="waitForSwitch"
+          :disabled="detecting"
+          title="截图前倒计时 3 秒，方便切到目标应用窗口"
+          @click="waitForSwitch = !waitForSwitch"
+        >
+          <Timer class="mini-icon" />留 3 秒切换窗口
+        </button>
+
         <button
           type="button"
           class="tonal-secondary"
@@ -625,6 +680,10 @@ defineExpose({
         >
           <Square />停止运行
         </button>
+      </div>
+
+      <div v-if="countdown" class="countdown-banner" role="status">
+        <Timer class="mini-icon" />{{ countdown }} 秒后截取画面，请立即切换到目标窗口…
       </div>
 
       <div class="preview-canvas-wrap">
@@ -879,6 +938,8 @@ defineExpose({
       <div v-if="activeTrigger" class="inspector-metric">
         <div class="line">
           <b style="font-size: 13px;">快速调参 · {{ triggers[activeTrigger.kind] || activeTrigger.kind }}</b>
+          <div class="spacer"></div>
+          <small v-if="frame" class="live-tune-tag">实时复检</small>
         </div>
 
         <template v-if="activeTrigger.kind === 'template'">
@@ -950,11 +1011,11 @@ defineExpose({
           <div class="row">
             <label>
               X
-              <input type="number" min="0" v-model.number="activeTrigger.x" :disabled="detecting" />
+              <input type="number" min="0" class="mono" v-model.number="activeTrigger.x" :disabled="detecting" />
             </label>
             <label>
               Y
-              <input type="number" min="0" v-model.number="activeTrigger.y" :disabled="detecting" />
+              <input type="number" min="0" class="mono" v-model.number="activeTrigger.y" :disabled="detecting" />
             </label>
           </div>
         </template>
@@ -987,14 +1048,6 @@ defineExpose({
         >
           <ScanSearch />重新检测
         </button>
-
-        <label class="line">
-          <input type="checkbox" v-model="waitForSwitch" />
-          留 3 秒切换窗口再截图
-        </label>
-        <small v-if="countdown" class="warning">
-          {{ countdown }} 秒后截图，请切换到目标窗口
-        </small>
       </div>
 
       <!-- Dynamic Palette Strip -->

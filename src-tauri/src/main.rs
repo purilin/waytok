@@ -15,6 +15,7 @@ use waytok_core::{
     model::{Region, Task, TemplateMode, Trigger, default_template_threshold},
     runner::{MouseOffset, Preview, Runner, Status, preview_image},
     vision::{Detector, RgbImage, crop_to_png, load_rgb},
+    wallpaper::{WallpaperTheme, extract_wallpaper_theme},
 };
 
 type Reply<T> = Result<T, String>;
@@ -26,6 +27,15 @@ async fn sessions() -> Reply<Vec<Display>> {
     tauri::async_runtime::spawn_blocking(|| displays().map_err(|e| format!("{e:#}")))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn wallpaper_theme(path: Option<String>) -> Reply<WallpaperTheme> {
+    tauri::async_runtime::spawn_blocking(move || {
+        extract_wallpaper_theme(path.as_deref()).map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -204,6 +214,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             sessions,
+            wallpaper_theme,
             inspect,
             crop_cached_frame,
             save_template,

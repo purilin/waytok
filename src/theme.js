@@ -177,53 +177,55 @@ export function generateScheme(seedHex = DEFAULT_SEED, dark = false) {
 
   const achromatic = seedC < 0.018
   const h1 = achromatic ? 168 : seedH
-  const h2 = (h1 + 16) % 360
+  const h2 = (h1 + 18) % 360
   const h3 = (h1 + 64) % 360
   const he = 26 // MD3 warm crimson error hue
 
-  const c1 = achromatic ? 0.028 : clamp(seedC * 1.08, 0.088, 0.145)
-  const c2 = achromatic ? 0.014 : clamp(c1 * 0.44, 0.036, 0.062)
-  const c3 = achromatic ? 0.042 : clamp(c1 * 0.84, 0.072, 0.118)
-  const cn = achromatic ? 0.004 : 0.010
-  const cnv = achromatic ? 0.008 : 0.020
+  // Expressive MD3 tonal balance: rich primary/secondary/tertiary + tasteful atmospheric surface tinting
+  const c1 = achromatic ? 0.030 : clamp(seedC * 1.12, 0.095, 0.155)
+  const c2 = achromatic ? 0.015 : clamp(c1 * 0.48, 0.040, 0.068)
+  const c3 = achromatic ? 0.044 : clamp(c1 * 0.88, 0.075, 0.125)
+  const cn = achromatic ? 0.004 : 0.0115
+  const cnv = achromatic ? 0.008 : 0.022
 
   if (!dark) {
-    const surface = oklchToHex(0.978, cn * 0.85, h1)
-    const surfaceDim = oklchToHex(0.902, cn * 1.15, h1)
+    // Luminous atmospheric surfaces that carry the seed/wallpaper mood without losing crisp clarity
+    const surface = oklchToHex(0.976, cn * 0.85, h1)
+    const surfaceDim = oklchToHex(0.904, cn * 1.15, h1)
     const surfaceContainerLowest = '#ffffff'
-    const surfaceContainerLow = oklchToHex(0.958, cn, h1)
-    const surfaceContainer = oklchToHex(0.940, cn * 1.1, h1)
-    const surfaceContainerHigh = oklchToHex(0.918, cn * 1.2, h1)
-    const surfaceContainerHighest = oklchToHex(0.892, cn * 1.3, h1)
+    const surfaceContainerLow = oklchToHex(0.958, cn * 0.98, h1)
+    const surfaceContainer = oklchToHex(0.940, cn * 1.10, h1)
+    const surfaceContainerHigh = oklchToHex(0.918, cn * 1.22, h1)
+    const surfaceContainerHighest = oklchToHex(0.892, cn * 1.32, h1)
 
-    const onSurface = ensureContrast(0.20, cn * 1.6, h1, surfaceContainerHighest, 9.0, true)
-    const onSurfaceVariant = ensureContrast(0.43, cnv, h1, surfaceContainerHighest, 4.7, true)
-    const outline = oklchToHex(0.57, cnv * 1.1, h1)
-    const outlineVariant = oklchToHex(0.83, cnv * 0.9, h1)
+    const onSurface = ensureContrast(0.19, cn * 1.5, h1, surfaceContainerHighest, 10.0, true)
+    const onSurfaceVariant = ensureContrast(0.43, cnv, h1, surfaceContainerHighest, 4.8, true)
+    const outline = oklchToHex(0.57, cnv * 1.05, h1)
+    const outlineVariant = oklchToHex(0.835, cnv * 0.88, h1)
 
     const primary = ensureContrast(0.45, c1, h1, surface, 5.2, true)
     const onPrimary = ensureContrast(1.0, 0, h1, primary, 4.8, false)
-    const primaryContainer = oklchToHex(0.905, clamp(c1 * 0.52, 0.03, 0.072), h1)
-    const onPrimaryContainer = ensureContrast(0.24, c1 * 0.85, h1, primaryContainer, 7.5, true)
+    const primaryContainer = oklchToHex(0.902, clamp(c1 * 0.56, 0.034, 0.078), h1)
+    const onPrimaryContainer = ensureContrast(0.24, c1 * 0.88, h1, primaryContainer, 7.5, true)
 
     const secondary = ensureContrast(0.47, c2, h2, surface, 4.8, true)
     const onSecondary = '#ffffff'
-    const secondaryContainer = oklchToHex(0.915, c2 * 0.65, h2)
-    const onSecondaryContainer = ensureContrast(0.25, c2 * 0.9, h2, secondaryContainer, 7.5, true)
+    const secondaryContainer = oklchToHex(0.912, c2 * 0.72, h2)
+    const onSecondaryContainer = ensureContrast(0.25, c2 * 0.92, h2, secondaryContainer, 7.5, true)
 
     const tertiary = ensureContrast(0.46, c3, h3, surface, 4.8, true)
     const onTertiary = '#ffffff'
-    const tertiaryContainer = oklchToHex(0.912, clamp(c3 * 0.52, 0.032, 0.068), h3)
-    const onTertiaryContainer = ensureContrast(0.25, c3 * 0.85, h3, tertiaryContainer, 7.5, true)
+    const tertiaryContainer = oklchToHex(0.908, clamp(c3 * 0.56, 0.036, 0.074), h3)
+    const onTertiaryContainer = ensureContrast(0.25, c3 * 0.88, h3, tertiaryContainer, 7.5, true)
 
     const error = ensureContrast(0.46, 0.165, he, surface, 5.2, true)
     const onError = '#ffffff'
-    const errorContainer = oklchToHex(0.918, 0.052, he)
+    const errorContainer = oklchToHex(0.918, 0.054, he)
     const onErrorContainer = ensureContrast(0.26, 0.125, he, errorContainer, 7.5, true)
 
-    const inverseSurface = oklchToHex(0.24, cn * 1.3, h1)
+    const inverseSurface = oklchToHex(0.23, cn * 1.3, h1)
     const inverseOnSurface = ensureContrast(0.95, cn * 0.7, h1, inverseSurface, 10.0, false)
-    const inversePrimary = ensureContrast(0.81, c1 * 0.82, h1, inverseSurface, 6.0, false)
+    const inversePrimary = ensureContrast(0.81, c1 * 0.84, h1, inverseSurface, 6.0, false)
 
     return {
       primary,
@@ -260,42 +262,42 @@ export function generateScheme(seedHex = DEFAULT_SEED, dark = false) {
     }
   }
 
-  // Dark Mode MD3 Expressive Scheme
-  const surface = oklchToHex(0.165, cn * 1.1, h1)
-  const surfaceDim = oklchToHex(0.140, cn * 1.1, h1)
-  const surfaceContainerLowest = oklchToHex(0.122, cn * 1.0, h1)
-  const surfaceContainerLow = oklchToHex(0.195, cn * 1.15, h1)
-  const surfaceContainer = oklchToHex(0.222, cn * 1.2, h1)
-  const surfaceContainerHigh = oklchToHex(0.258, cn * 1.25, h1)
-  const surfaceContainerHighest = oklchToHex(0.296, cn * 1.3, h1)
+  // Dark Mode MD3 Expressive Atmospheric Scheme
+  const surface = oklchToHex(0.148, cn * 1.05, h1)
+  const surfaceDim = oklchToHex(0.125, cn * 1.00, h1)
+  const surfaceContainerLowest = oklchToHex(0.112, cn * 0.95, h1)
+  const surfaceContainerLow = oklchToHex(0.178, cn * 1.12, h1)
+  const surfaceContainer = oklchToHex(0.208, cn * 1.20, h1)
+  const surfaceContainerHigh = oklchToHex(0.244, cn * 1.26, h1)
+  const surfaceContainerHighest = oklchToHex(0.284, cn * 1.32, h1)
 
-  const onSurface = ensureContrast(0.92, cn * 0.9, h1, surfaceContainerHighest, 9.0, false)
-  const onSurfaceVariant = ensureContrast(0.77, cnv * 0.95, h1, surfaceContainerHighest, 4.8, false)
-  const outline = oklchToHex(0.59, cnv * 0.95, h1)
-  const outlineVariant = oklchToHex(0.36, cnv * 0.95, h1)
+  const onSurface = ensureContrast(0.925, cn * 0.88, h1, surfaceContainerHighest, 9.0, false)
+  const onSurfaceVariant = ensureContrast(0.76, cnv * 0.95, h1, surfaceContainerHighest, 4.8, false)
+  const outline = oklchToHex(0.58, cnv * 0.95, h1)
+  const outlineVariant = oklchToHex(0.34, cnv * 0.92, h1)
 
-  const primary = ensureContrast(0.81, clamp(c1 * 0.84, 0.068, 0.118), h1, surfaceContainer, 6.2, false)
-  const onPrimary = ensureContrast(0.22, c1 * 0.82, h1, primary, 6.5, true)
-  const primaryContainer = oklchToHex(0.34, clamp(c1 * 0.72, 0.042, 0.088), h1)
-  const onPrimaryContainer = ensureContrast(0.92, c1 * 0.55, h1, primaryContainer, 7.5, false)
+  const primary = ensureContrast(0.81, clamp(c1 * 0.86, 0.072, 0.124), h1, surfaceContainer, 6.2, false)
+  const onPrimary = ensureContrast(0.21, c1 * 0.82, h1, primary, 6.5, true)
+  const primaryContainer = oklchToHex(0.34, clamp(c1 * 0.76, 0.044, 0.094), h1)
+  const onPrimaryContainer = ensureContrast(0.92, c1 * 0.56, h1, primaryContainer, 7.5, false)
 
-  const secondary = ensureContrast(0.80, c2 * 0.92, h2, surfaceContainer, 6.0, false)
-  const onSecondary = ensureContrast(0.23, c2 * 0.85, h2, secondary, 6.5, true)
-  const secondaryContainer = oklchToHex(0.33, c2 * 0.82, h2)
-  const onSecondaryContainer = ensureContrast(0.91, c2 * 0.55, h2, secondaryContainer, 7.5, false)
+  const secondary = ensureContrast(0.80, c2 * 0.94, h2, surfaceContainer, 6.0, false)
+  const onSecondary = ensureContrast(0.22, c2 * 0.85, h2, secondary, 6.5, true)
+  const secondaryContainer = oklchToHex(0.33, c2 * 0.86, h2)
+  const onSecondaryContainer = ensureContrast(0.91, c2 * 0.56, h2, secondaryContainer, 7.5, false)
 
-  const tertiary = ensureContrast(0.81, clamp(c3 * 0.82, 0.06, 0.105), h3, surfaceContainer, 6.0, false)
-  const onTertiary = ensureContrast(0.23, c3 * 0.8, h3, tertiary, 6.5, true)
-  const tertiaryContainer = oklchToHex(0.34, clamp(c3 * 0.68, 0.045, 0.082), h3)
-  const onTertiaryContainer = ensureContrast(0.92, c3 * 0.52, h3, tertiaryContainer, 7.5, false)
+  const tertiary = ensureContrast(0.81, clamp(c3 * 0.84, 0.064, 0.112), h3, surfaceContainer, 6.0, false)
+  const onTertiary = ensureContrast(0.22, c3 * 0.80, h3, tertiary, 6.5, true)
+  const tertiaryContainer = oklchToHex(0.34, clamp(c3 * 0.72, 0.048, 0.088), h3)
+  const onTertiaryContainer = ensureContrast(0.92, c3 * 0.54, h3, tertiaryContainer, 7.5, false)
 
-  const error = ensureContrast(0.80, 0.118, he, surfaceContainer, 6.0, false)
-  const onError = ensureContrast(0.23, 0.12, he, error, 6.5, true)
-  const errorContainer = oklchToHex(0.35, 0.11, he)
+  const error = ensureContrast(0.80, 0.122, he, surfaceContainer, 6.0, false)
+  const onError = ensureContrast(0.22, 0.12, he, error, 6.5, true)
+  const errorContainer = oklchToHex(0.35, 0.112, he)
   const onErrorContainer = ensureContrast(0.92, 0.055, he, errorContainer, 7.5, false)
 
-  const inverseSurface = oklchToHex(0.91, cn * 0.9, h1)
-  const inverseOnSurface = ensureContrast(0.22, cn * 1.2, h1, inverseSurface, 10.0, true)
+  const inverseSurface = oklchToHex(0.92, cn * 0.90, h1)
+  const inverseOnSurface = ensureContrast(0.20, cn * 1.2, h1, inverseSurface, 10.0, true)
   const inversePrimary = ensureContrast(0.45, c1, h1, inverseSurface, 5.0, true)
 
   return {
@@ -340,6 +342,17 @@ export function schemeToCssVars(scheme, dark) {
     const kebab = key.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)
     vars[`--md-${kebab}`] = value
   }
+  // Expressive atmospheric depth, glow, glass & hairline tokens
+  vars['--md-hero-glow'] =
+    `radial-gradient(125% 95% at 10% 0%, color-mix(in srgb, ${scheme.primary} ${isDark ? '22%' : '14%'}, transparent) 0%, color-mix(in srgb, ${scheme.tertiary} ${isDark ? '14%' : '9%'}, transparent) 48%, transparent 100%)`
+  vars['--md-accent-soft'] = `color-mix(in srgb, ${scheme.primary} ${isDark ? '18%' : '12%'}, transparent)`
+  vars['--md-surface-glass'] = `color-mix(in srgb, ${isDark ? scheme.surfaceContainerHigh : scheme.surfaceContainerLowest} ${isDark ? '78%' : '82%'}, transparent)`
+  vars['--md-specular-rim'] = isDark ? 'rgba(255, 255, 255, 0.11)' : 'rgba(255, 255, 255, 0.78)'
+  vars['--surface-wash'] = `color-mix(in srgb, ${scheme.primary} ${isDark ? '16%' : '11%'}, transparent)`
+  vars['--surface-hover'] = isDark ? 'rgba(255, 255, 255, 0.065)' : 'rgba(23, 23, 27, 0.048)'
+  vars['--hairline'] = isDark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(23, 23, 27, 0.085)'
+  vars['--hairline-strong'] = isDark ? 'rgba(255, 255, 255, 0.16)' : 'rgba(23, 23, 27, 0.14)'
+
   // Legacy aliases mapped cleanly so existing stylesheets & components stay cohesive
   vars['--bg'] = scheme.surface
   vars['--panel'] = isDark ? scheme.surfaceContainer : scheme.surfaceContainerLowest
@@ -431,8 +444,31 @@ export function extractSeedFromImageElement(img) {
   }
 }
 
+function sanitizePalette(list) {
+  if (!Array.isArray(list)) return []
+  const seen = new Set()
+  const out = []
+  for (const raw of list) {
+    const hex = normalizeHex(raw)
+    if (hex && !seen.has(hex)) {
+      seen.add(hex)
+      out.push(hex)
+      if (out.length >= 12) break
+    }
+  }
+  return out
+}
+
 export function loadThemeState() {
-  const fallback = { seed: DEFAULT_SEED, mode: 'system', dynamicFromPreview: false }
+  const fallback = {
+    seed: DEFAULT_SEED,
+    mode: 'system',
+    dynamicFromPreview: false,
+    dynamicFromWallpaper: false,
+    wallpaperPath: '',
+    wallpaperPalette: [],
+    wallpaperSource: '',
+  }
   if (typeof localStorage === 'undefined') return fallback
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
@@ -441,7 +477,19 @@ export function loadThemeState() {
     const seed = normalizeHex(parsed?.seed) || DEFAULT_SEED
     const mode = ['system', 'light', 'dark'].includes(parsed?.mode) ? parsed.mode : 'system'
     const dynamicFromPreview = Boolean(parsed?.dynamicFromPreview)
-    return { seed, mode, dynamicFromPreview }
+    const dynamicFromWallpaper = Boolean(parsed?.dynamicFromWallpaper)
+    const wallpaperPath = typeof parsed?.wallpaperPath === 'string' ? parsed.wallpaperPath : ''
+    const wallpaperPalette = sanitizePalette(parsed?.wallpaperPalette)
+    const wallpaperSource = typeof parsed?.wallpaperSource === 'string' ? parsed.wallpaperSource : ''
+    return {
+      seed,
+      mode,
+      dynamicFromPreview,
+      dynamicFromWallpaper,
+      wallpaperPath,
+      wallpaperPalette,
+      wallpaperSource,
+    }
   } catch {
     return fallback
   }
@@ -454,6 +502,10 @@ export function saveThemeState(state) {
       seed: normalizeHex(state.seed) || DEFAULT_SEED,
       mode: ['system', 'light', 'dark'].includes(state.mode) ? state.mode : 'system',
       dynamicFromPreview: Boolean(state.dynamicFromPreview),
+      dynamicFromWallpaper: Boolean(state.dynamicFromWallpaper),
+      wallpaperPath: typeof state.wallpaperPath === 'string' ? state.wallpaperPath : '',
+      wallpaperPalette: sanitizePalette(state.wallpaperPalette),
+      wallpaperSource: typeof state.wallpaperSource === 'string' ? state.wallpaperSource : '',
     }
     localStorage.setItem(STORAGE_KEY, JSON.stringify(payload))
   } catch {

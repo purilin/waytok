@@ -1,6 +1,6 @@
 use crate::{
     desktop::{self, Mouse, check, wait},
-    model::{Action, Region, Task, Trigger},
+    model::{Action, MouseTarget, Region, Task, Trigger},
     vision::{DetectReport, Detector, Hit, RgbImage, extract_palette},
 };
 use anyhow::{Context, Result, ensure};
@@ -242,7 +242,7 @@ fn execute_steps(
     path: &mut Vec<usize>,
     current_frame: &mut Option<RgbImage>,
     frame_size: &mut Option<(u32, u32)>,
-    active_hit: &mut Hit,
+    active_hit: &mut Option<Hit>,
     did_act: &mut bool,
 ) -> Result<()> {
     let total = actions.len();
@@ -258,7 +258,14 @@ fn execute_steps(
             | Action::Command { .. } => {
                 ctx.set_phase(format!("执行动作 {step} / {total}"));
                 ctx.session.verify()?;
-                let size = if matches!(a, Action::Mouse { .. }) {
+                let needs_frame_size = matches!(
+                    a,
+                    Action::Mouse {
+                        target: MouseTarget::Hit,
+                        ..
+                    }
+                ) && active_hit.is_some();
+                let size = if needs_frame_size {
                     ctx.ensure_frame_size(current_frame, frame_size)?
                 } else {
                     frame_size.unwrap_or((0, 0))
@@ -291,7 +298,7 @@ fn execute_steps(
                     && (!*edge || !was_visible || matches!(trigger, Trigger::Point { .. }));
                 ctx.edge_state.insert(path.clone(), hit.is_some());
                 if let Some(h) = hit.filter(|_| fire) {
-                    *active_hit = h;
+                    *active_hit = Some(h);
                     path.push(0);
                     let r = execute_steps(
                         ctx,
@@ -339,7 +346,7 @@ fn execute_steps(
                     };
                     check(ctx.stop)?;
                     if let Some(h) = hit {
-                        *active_hit = h;
+                        *active_hit = Some(h);
                         path.push(0);
                         let r = execute_steps(
                             ctx,
@@ -481,7 +488,7 @@ impl Runner {
                 session.verify()?;
                 let mut current_frame = None;
                 let mut frame_size = None;
-                let mut active_hit = Hit::exact(0, 0);
+                let mut active_hit: Option<Hit> = None;
                 let mut did_act = false;
                 let mut path = Vec::new();
                 execute_steps(
@@ -499,10 +506,11 @@ impl Runner {
                     if did_act {
                         s.fired += 1;
                         let n = s.fired;
-                        s.log(format!(
-                            "第 {n} 次 · 命中 ({}, {})",
-                            active_hit.x, active_hit.y
-                        ));
+                        if let Some(h) = active_hit {
+                            s.log(format!("第 {n} 次 · 命中 ({}, {})", h.x, h.y));
+                        } else {
+                            s.log(format!("第 {n} 次 · 执行完成"));
+                        }
                         t.count > 0 && n == t.count as u64
                     } else {
                         false
@@ -532,13 +540,19 @@ impl Runner {
             if let Some(hit) = hit.filter(|_| fire) {
                 let dims = frame.dimensions();
                 for a in &t.actions {
-                    if let Action::Mouse { dx, dy, .. } = a {
+                    if let Action::Mouse {
+                        target: MouseTarget::Hit,
+                        dx,
+                        dy,
+                        ..
+                    } = a
+                    {
                         desktop::target(hit, *dx, *dy, dims)?;
                     }
                 }
                 let mut current_frame = Some(frame);
                 let mut frame_size = Some(dims);
-                let mut active_hit = hit;
+                let mut active_hit = Some(hit);
                 let mut did_act = false;
                 let mut path = Vec::new();
                 execute_steps(
@@ -642,8 +656,10 @@ mod tests {
                         edge: false,
                         then: vec![Action::Mouse {
                             button: Button::Left,
+                            target: MouseTarget::Hit,
                             dx: 0,
                             dy: 0,
+                            hold: 0,
                         }],
                         otherwise: vec![],
                     }],

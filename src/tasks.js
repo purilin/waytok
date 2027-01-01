@@ -39,10 +39,20 @@ export function trigger(kind) {
   }
 }
 
-export function action(kind) {
+export function action(kind, opts = {}) {
   switch (kind) {
-    case 'mouse':
-      return { kind: 'mouse', button: 'left', dx: 0, dy: 0 }
+    case 'mouse': {
+      const target = opts?.target === 'current' ? 'current' : 'hit'
+      const rawButton = opts?.button || 'left'
+      const button = target === 'current' && rawButton === 'move' ? 'left' : rawButton
+      const dx = Number.isFinite(opts?.dx) ? opts.dx : 0
+      const dy = Number.isFinite(opts?.dy) ? opts.dy : 0
+      const hold =
+        Number.isFinite(opts?.hold) && opts.hold > 0
+          ? Math.min(10000, Math.round(opts.hold))
+          : 0
+      return { kind: 'mouse', button, target, dx, dy, hold }
+    }
     case 'key':
       return { kind: 'key', chord: 'Return' }
     case 'text':
@@ -79,6 +89,29 @@ export function action(kind) {
   }
 }
 
+export const TASK_PRESETS = [
+  {
+    id: 'blank',
+    name: '固定位置点击',
+    description: '点击屏幕上的指定坐标位置',
+  },
+  {
+    id: 'game-click',
+    name: '游戏原地触发点击',
+    description: '不移动光标，适合 3D 游戏与锁视角场景',
+  },
+  {
+    id: 'detect-click',
+    name: '识别画面后点击',
+    description: '检测到图片模板出现时自动点击命中位置',
+  },
+  {
+    id: 'loop-click',
+    name: '定时原地连点',
+    description: '按固定节奏在当前光标位置连续点击',
+  },
+]
+
 export function newTask(display, name = '新建任务') {
   return {
     id: crypto.randomUUID(),
@@ -98,6 +131,72 @@ export function newTask(display, name = '新建任务') {
     delay: 3000,
     count: 1,
     edge: false,
+  }
+}
+
+export function createTaskFromPreset(presetId, display, name) {
+  switch (presetId) {
+    case 'game-click':
+      return {
+        id: crypto.randomUUID(),
+        name: name || '游戏原地触发点击',
+        display,
+        trigger: trigger('always'),
+        actions: [
+          action('mouse', { button: 'left', target: 'current', hold: 30 }),
+          {
+            kind: 'waitUntil',
+            trigger: trigger('template'),
+            timeout: 10000,
+            interval: 250,
+            then: [action('mouse', { button: 'left', target: 'current', hold: 30 })],
+            onTimeout: [],
+          },
+          action('wait'),
+        ],
+        interval: 1000,
+        delay: 3000,
+        count: 0,
+        edge: false,
+      }
+    case 'detect-click':
+      return {
+        id: crypto.randomUUID(),
+        name: name || '识别画面后点击',
+        display,
+        trigger: trigger('always'),
+        actions: [
+          {
+            kind: 'ifDetected',
+            trigger: trigger('template'),
+            edge: true,
+            then: [action('mouse', { button: 'left', target: 'hit' })],
+            otherwise: [],
+          },
+        ],
+        interval: 500,
+        delay: 3000,
+        count: 0,
+        edge: false,
+      }
+    case 'loop-click':
+      return {
+        id: crypto.randomUUID(),
+        name: name || '定时原地连点',
+        display,
+        trigger: trigger('always'),
+        actions: [
+          action('mouse', { button: 'left', target: 'current', hold: 25 }),
+          { kind: 'wait', ms: 300 },
+        ],
+        interval: 500,
+        delay: 3000,
+        count: 0,
+        edge: false,
+      }
+    case 'blank':
+    default:
+      return newTask(display, name || '新建任务')
   }
 }
 
@@ -174,6 +273,26 @@ export function normalizeStep(raw) {
       steps: Array.isArray(cloned.steps) ? cloned.steps.map(normalizeStep) : [],
     }
   }
+  if (cloned.kind === 'mouse') {
+    const target = cloned.target === 'current' ? 'current' : 'hit'
+    const rawButton = cloned.button || 'left'
+    const button = target === 'current' && rawButton === 'move' ? 'left' : rawButton
+    const dx = Number.isFinite(cloned.dx) ? cloned.dx : 0
+    const dy = Number.isFinite(cloned.dy) ? cloned.dy : 0
+    const hold =
+      Number.isFinite(cloned.hold) && cloned.hold > 0
+        ? Math.min(10000, Math.round(cloned.hold))
+        : 0
+    return {
+      ...cloned,
+      kind: 'mouse',
+      button,
+      target,
+      dx,
+      dy,
+      hold,
+    }
+  }
   const defaults = action(cloned.kind)
   const merged = { ...defaults, ...cloned }
   return merged
@@ -229,7 +348,7 @@ export function collectMouseOffsets(steps = []) {
   const offsets = []
   if (!Array.isArray(steps)) return offsets
   for (const [i, item] of steps.entries()) {
-    if (item?.kind === 'mouse') {
+    if (item?.kind === 'mouse' && item.target !== 'current') {
       offsets.push({
         step: i + 1,
         dx: item.dx ?? 0,

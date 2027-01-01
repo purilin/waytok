@@ -4,10 +4,13 @@ import {
   triggers,
   templateModes,
   actions,
+  TASK_PRESETS,
   newTask,
+  createTaskFromPreset,
   trigger,
   action,
   cloneStep,
+  normalizeStep,
   normalizeTask,
   migrateTopTriggerToBlock,
   hasStepKind,
@@ -27,6 +30,7 @@ import {
   contrastRatio,
   extractSeedFromPalette,
   loadThemeState,
+  saveThemeState,
   applyTheme,
 } from './theme.js'
 
@@ -244,9 +248,172 @@ test('theme persistence and applyTheme are safe in Node environment', () => {
   assert.equal(state.seed, DEFAULT_SEED)
   assert.equal(state.mode, 'system')
   assert.equal(state.dynamicFromPreview, false)
+  assert.equal(state.dynamicFromWallpaper, false)
+  assert.equal(state.wallpaperPath, '')
+  assert.deepEqual(state.wallpaperPalette, [])
+  assert.equal(state.wallpaperSource, '')
 
   const applied = applyTheme({ seed: '#5f52a3', mode: 'dark' })
   assert.equal(applied.dark, true)
   assert.equal(applied.seed, '#5f52a3')
   assert.match(applied.scheme.primary, HEX_RE)
+})
+
+test('mouse action defaults, normalization, hold clamping, and offset filtering', () => {
+  const hitMouse = action('mouse')
+  assert.deepEqual(hitMouse, {
+    kind: 'mouse',
+    button: 'left',
+    target: 'hit',
+    dx: 0,
+    dy: 0,
+    hold: 0,
+  })
+
+  const currentMouse = action('mouse', { target: 'current', button: 'move', hold: 35.6 })
+  assert.equal(currentMouse.target, 'current')
+  assert.equal(currentMouse.button, 'left')
+  assert.equal(currentMouse.hold, 36)
+
+  // Legacy mouse step without target/hold normalizes cleanly with target='hit'
+  const normLegacy = normalizeStep({ kind: 'mouse', dx: 15 })
+  assert.equal(normLegacy.target, 'hit')
+  assert.equal(normLegacy.button, 'left')
+  assert.equal(normLegacy.dx, 15)
+  assert.equal(normLegacy.dy, 0)
+  assert.equal(normLegacy.hold, 0)
+
+  // Preserves 'current', fixes 'move', clamps hold into [0, 10000]
+  const normCurrent = normalizeStep({
+    kind: 'mouse',
+    target: 'current',
+    button: 'move',
+    dx: Number.NaN,
+    dy: -12,
+    hold: 25000,
+  })
+  assert.equal(normCurrent.target, 'current')
+  assert.equal(normCurrent.button, 'left')
+  assert.equal(normCurrent.dx, 0)
+  assert.equal(normCurrent.dy, -12)
+  assert.equal(normCurrent.hold, 10000)
+
+  const normNegHold = normalizeStep({ kind: 'mouse', target: 'hit', hold: -50 })
+  assert.equal(normNegHold.hold, 0)
+
+  // collectMouseOffsets skips in-place ('current') clicks while keeping 1-based step indices
+  const offsets = collectMouseOffsets([
+    action('mouse', { target: 'current', dx: 99, dy: 99 }),
+    action('wait'),
+    action('mouse', { target: 'hit', dx: 12, dy: -4 }),
+    { kind: 'mouse', button: 'right', dx: 5, dy: 6 },
+  ])
+  assert.deepEqual(offsets, [
+    { step: 3, dx: 12, dy: -4 },
+    { step: 4, dx: 5, dy: 6 },
+  ])
+})
+
+test('createTaskFromPreset builds game-click, detect-click, loop-click, and blank tasks', () => {
+  assert.deepEqual(
+    TASK_PRESETS.map((p) => p.id),
+    ['blank', 'game-click', 'detect-click', 'loop-click'],
+  )
+
+  const game = createTaskFromPreset('game-click', 'wayland-0')
+  assert.equal(game.display, 'wayland-0')
+  assert.deepEqual(game.trigger, { kind: 'always' })
+  assert.equal(game.count, 0)
+  assert.equal(game.interval, 1000)
+  assert.equal(game.actions.length, 3)
+  assert.equal(game.actions[0].kind, 'mouse')
+  assert.equal(game.actions[0].target, 'current')
+  assert.equal(game.actions[0].hold, 30)
+  assert.equal(game.actions[1].kind, 'waitUntil')
+  assert.equal(game.actions[1].trigger.kind, 'template')
+  assert.equal(game.actions[1].then[0].kind, 'mouse')
+  assert.equal(game.actions[1].then[0].target, 'current')
+  assert.equal(game.actions[1].then[0].hold, 30)
+  assert.equal(game.actions[2].kind, 'wait')
+  assert.equal(game.actions[2].ms, 500)
+
+  const detect = createTaskFromPreset('detect-click', 'wayland-1')
+  assert.equal(detect.count, 0)
+  assert.equal(detect.interval, 500)
+  assert.equal(detect.actions[0].kind, 'ifDetected')
+  assert.equal(detect.actions[0].edge, true)
+  assert.equal(detect.actions[0].then[0].target, 'hit')
+
+  const loop = createTaskFromPreset('loop-click', 'wayland-2')
+  assert.equal(loop.count, 0)
+  assert.equal(loop.interval, 500)
+  assert.equal(loop.actions[0].target, 'current')
+  assert.equal(loop.actions[0].hold, 25)
+  assert.equal(loop.actions[1].ms, 300)
+
+  const blank = createTaskFromPreset('blank', 'wayland-0')
+  assert.equal(blank.actions[0].kind, 'ifDetected')
+  assert.equal(blank.actions[0].trigger.kind, 'point')
+})
+
+test('schemeToCssVars exports expressive tokens and theme persistence round-trips wallpaper fields', () => {
+  for (const dark of [false, true]) {
+    const scheme = generateScheme('#5f52a3', dark)
+    const vars = schemeToCssVars(scheme, dark)
+    assert.ok(vars['--md-hero-glow'].includes('radial-gradient'))
+    assert.ok(vars['--md-accent-soft'].includes(scheme.primary))
+    assert.ok(vars['--md-surface-glass'].includes('color-mix'))
+    assert.ok(vars['--md-specular-rim'])
+    assert.ok(vars['--surface-wash'].includes(scheme.primary))
+    assert.ok(vars['--surface-hover'])
+    assert.ok(vars['--hairline'])
+    assert.ok(vars['--hairline-strong'])
+  }
+
+  // Round-trip extended state with mocked localStorage (including legacy partial payload)
+  const store = new Map()
+  const prevStorage = globalThis.localStorage
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  }
+  try {
+    // Legacy v1 state without wallpaper fields loads with safe defaults
+    store.set('waytok.theme.v1', JSON.stringify({ seed: '#5f52a3', mode: 'dark', dynamicFromPreview: true }))
+    const legacyLoaded = loadThemeState()
+    assert.deepEqual(legacyLoaded, {
+      seed: '#5f52a3',
+      mode: 'dark',
+      dynamicFromPreview: true,
+      dynamicFromWallpaper: false,
+      wallpaperPath: '',
+      wallpaperPalette: [],
+      wallpaperSource: '',
+    })
+
+    // Save & reload full wallpaper state
+    saveThemeState({
+      seed: '#1a6585',
+      mode: 'light',
+      dynamicFromPreview: false,
+      dynamicFromWallpaper: true,
+      wallpaperPath: '/home/user/Pictures/sky.jpg',
+      wallpaperPalette: ['#1a6585', '#5f52a3', 'invalid', '#1A6585', '#9c4328'],
+      wallpaperSource: 'swww',
+    })
+    const loaded = loadThemeState()
+    assert.deepEqual(loaded, {
+      seed: '#1a6585',
+      mode: 'light',
+      dynamicFromPreview: false,
+      dynamicFromWallpaper: true,
+      wallpaperPath: '/home/user/Pictures/sky.jpg',
+      wallpaperPalette: ['#1a6585', '#5f52a3', '#9c4328'],
+      wallpaperSource: 'swww',
+    })
+  } finally {
+    if (prevStorage === undefined) delete globalThis.localStorage
+    else globalThis.localStorage = prevStorage
+  }
 })

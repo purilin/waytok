@@ -54,6 +54,14 @@ async function scenario() {
             fired: 0,
             logs: [],
           }
+        case 'wallpaper_theme':
+          return {
+            path: args?.path || '/demo/wall.jpg',
+            source: 'Noctalia',
+            seed: '#3b7dd8',
+            palette: ['#3b7dd8', '#984061', '#146754'],
+            thumbnail: canvas.toDataURL(),
+          }
         case 'inspect':
           inspected = args
           inspectCalls.push(args)
@@ -225,6 +233,19 @@ async function scenario() {
     throw new Error('edit other task failed')
   }
 
+  // 5b. Verify toggling a mouse step to 原地点击 cleanly hides its offset <details> inputs, then restore
+  const firstMouseCard = document.querySelector('.step-card.kind-mouse')
+  await click(/原地点击/, firstMouseCard)
+  const offsetsAfterCurrent = document.querySelectorAll('.step-card details input')
+  if (offsetsAfterCurrent.length !== 2) {
+    throw new Error('expected 2 mouse offset inputs after switching one to 原地点击, got ' + offsetsAfterCurrent.length)
+  }
+  await click(/移动到命中点/, firstMouseCard)
+  const offsetsRestored = document.querySelectorAll('.step-card details input')
+  if (offsetsRestored.length !== 4) {
+    throw new Error('expected 4 mouse offset inputs restored, got ' + offsetsRestored.length)
+  }
+
   const beforeDetectCalls = inspectCalls.length
   await click('预览检测', document.querySelector('.trigger-fields'))
   await waitFor(() => inspectCalls.length > beforeDetectCalls, 'preview inspect call')
@@ -245,7 +266,7 @@ async function scenario() {
     throw new Error('preview target markers/warning mismatch: ' + inspector?.innerText)
   }
 
-  // 6. Switch Dynamic Color Studio seed
+  // 6. Switch Dynamic Color Studio seed + Sync Wallpaper theme
   const primaryBefore = document.documentElement.style.getPropertyValue('--md-primary').trim()
   await click(/动态配色/, document.querySelector('aside'))
   const popover = await waitFor(() => document.querySelector('.theme-popover'), 'theme popover')
@@ -256,6 +277,15 @@ async function scenario() {
   }
   if (!document.querySelector('.theme-trigger')?.innerText.includes('#5f52a3')) {
     throw new Error('theme trigger seed label did not update')
+  }
+  await click('同步壁纸', popover)
+  await waitFor(
+    () => document.querySelector('.theme-trigger')?.innerText.includes('#3b7dd8'),
+    'wallpaper seed applied to theme trigger',
+  )
+  const primaryAfterWall = document.documentElement.style.getPropertyValue('--md-primary').trim()
+  if (!primaryAfterWall || primaryAfterWall === primaryAfter) {
+    throw new Error(`wallpaper sync did not update --md-primary (${primaryAfter} -> ${primaryAfterWall})`)
   }
   popover.querySelector('[title="关闭"]').click()
   await tick()

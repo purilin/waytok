@@ -19,6 +19,18 @@ pub const fn default_wait_interval() -> u64 {
     250
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum MouseTarget {
+    #[default]
+    Hit,
+    Current,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Region {
     pub x: u32,
@@ -98,8 +110,14 @@ pub enum Trigger {
 pub enum Action {
     Mouse {
         button: Button,
+        #[serde(default)]
+        target: MouseTarget,
+        #[serde(default)]
         dx: i32,
+        #[serde(default)]
         dy: i32,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        hold: u64,
     },
     Key {
         chord: String,
@@ -252,7 +270,18 @@ impl Action {
             "步骤嵌套层级不能超过 {MAX_ACTION_DEPTH} 层"
         );
         match self {
-            Self::Mouse { .. } => (),
+            Self::Mouse {
+                button,
+                target,
+                hold,
+                ..
+            } => {
+                ensure!(
+                    !(matches!(target, MouseTarget::Current) && matches!(button, Button::Move)),
+                    "原地点击模式不能使用「仅移动」"
+                );
+                ensure!(*hold <= 10_000, "鼠标按住时长最长 10 秒");
+            }
             Self::Wait { ms } => ensure!(*ms <= 3600000, "单次等待最长一小时"),
             Self::Command { script } => ensure!(!script.trim().is_empty(), "命令不能为空"),
             Self::Text { text } => ensure!(!text.is_empty(), "输入文字不能为空"),
@@ -491,8 +520,10 @@ mod tests {
                         edge: true,
                         then: vec![Action::Mouse {
                             button: Button::Left,
+                            target: MouseTarget::Hit,
                             dx: 1,
                             dy: 2,
+                            hold: 0,
                         }],
                         otherwise: vec![Action::Wait { ms: 50 }],
                     }],
@@ -594,5 +625,84 @@ mod tests {
             steps: vec![ok_action],
         };
         assert!(too_deep.validate().is_err());
+    }
+
+    #[test]
+    fn mouse_target_hold_validation_and_legacy_deserialization() {
+        // Legacy mouse JSON without target/hold defaults to Hit and hold=0.
+        let legacy: Action =
+            serde_json::from_str(r#"{"kind":"mouse","button":"left","dx":4,"dy":-2}"#).unwrap();
+        legacy.validate().unwrap();
+        match legacy {
+            Action::Mouse {
+                button,
+                target,
+                dx,
+                dy,
+                hold,
+            } => {
+                assert_eq!(button, Button::Left);
+                assert_eq!(target, MouseTarget::Hit);
+                assert_eq!((dx, dy), (4, -2));
+                assert_eq!(hold, 0);
+            }
+            _ => panic!("expected Action::Mouse"),
+        }
+
+        // Legacy/minimal JSON also allows omitting dx/dy.
+        let minimal: Action =
+            serde_json::from_str(r#"{"kind":"mouse","button":"right","target":"current"}"#)
+                .unwrap();
+        minimal.validate().unwrap();
+        let serialized_minimal = serde_json::to_string(&minimal).unwrap();
+        assert!(!serialized_minimal.contains("\"hold\""));
+
+        // Current target with hold roundtrips and validates up to 10_000 ms.
+        let in_place = Action::Mouse {
+            button: Button::Left,
+            target: MouseTarget::Current,
+            dx: 0,
+            dy: 0,
+            hold: 10_000,
+        };
+        in_place.validate().unwrap();
+        let serialized = serde_json::to_string(&in_place).unwrap();
+        assert!(serialized.contains("\"target\":\"current\""));
+        assert!(serialized.contains("\"hold\":10000"));
+        let roundtrip: Action = serde_json::from_str(&serialized).unwrap();
+        roundtrip.validate().unwrap();
+
+        // Current target cannot use Button::Move.
+        let invalid_move = Action::Mouse {
+            button: Button::Move,
+            target: MouseTarget::Current,
+            dx: 0,
+            dy: 0,
+            hold: 0,
+        };
+        let err = invalid_move.validate().unwrap_err().to_string();
+        assert!(err.contains("原地点击模式不能使用「仅移动」"), "{err}");
+
+        // Hit target can still use Button::Move.
+        Action::Mouse {
+            button: Button::Move,
+            target: MouseTarget::Hit,
+            dx: 0,
+            dy: 0,
+            hold: 0,
+        }
+        .validate()
+        .unwrap();
+
+        // Hold over 10s is rejected.
+        let too_long_hold = Action::Mouse {
+            button: Button::Left,
+            target: MouseTarget::Current,
+            dx: 0,
+            dy: 0,
+            hold: 10_001,
+        };
+        let err = too_long_hold.validate().unwrap_err().to_string();
+        assert!(err.contains("鼠标按住时长最长 10 秒"), "{err}");
     }
 }
