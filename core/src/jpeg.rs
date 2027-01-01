@@ -4,6 +4,7 @@ use image::RgbImage;
 use std::{
     ffi::{c_int, c_ulong, c_void},
     ptr,
+    sync::Mutex,
 };
 
 // The TurboJPEG 2 API is available in both libjpeg-turbo 2.x and 3.x.
@@ -32,20 +33,31 @@ unsafe extern "C" {
 
 struct Compressor {
     handle: *mut c_void,
-    output: *mut u8,
+}
+
+// SAFETY: TurboJPEG compression handles may be used across threads as long as
+// access is serialized; the global mutex below guarantees that.
+unsafe impl Send for Compressor {}
+
+impl Compressor {
+    fn create() -> Result<Self> {
+        // SAFETY: tjInitCompress takes no arguments and returns null on failure.
+        let handle = unsafe { tjInitCompress() };
+        ensure!(!handle.is_null(), "无法初始化 JPEG 编码器");
+        Ok(Self { handle })
+    }
 }
 
 impl Drop for Compressor {
     fn drop(&mut self) {
-        // SAFETY: both resources belong to this call, including on error.
+        // SAFETY: the handle was returned by tjInitCompress and is unused after.
         unsafe {
-            if !self.output.is_null() {
-                tjFree(self.output);
-            }
             tjDestroy(self.handle);
         }
     }
 }
+
+static COMPRESSOR: Mutex<Option<Compressor>> = Mutex::new(None);
 
 pub(crate) fn encode(img: &RgbImage, max_width: u32, quality: u8) -> Result<Vec<u8>> {
     let (w, h) = img.dimensions();
@@ -60,37 +72,48 @@ pub(crate) fn encode(img: &RgbImage, max_width: u32, quality: u8) -> Result<Vec<
     } else {
         img
     };
-    // SAFETY: tjInitCompress takes no arguments and returns null on failure.
-    let handle = unsafe { tjInitCompress() };
-    ensure!(!handle.is_null(), "无法初始化 JPEG 编码器");
-    let mut encoder = Compressor {
-        handle,
-        output: ptr::null_mut(),
-    };
+    let mut slot = COMPRESSOR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.is_none() {
+        *slot = Some(Compressor::create()?);
+    }
+    let handle = slot.as_ref().unwrap().handle;
+    let mut output = ptr::null_mut();
     let mut len = 0;
     // SAFETY: source is packed RGB8 of exactly the supplied dimensions.
     // Passing a null destination asks TurboJPEG to allocate its own buffer.
     let status = unsafe {
         tjCompress2(
-            encoder.handle,
+            handle,
             source.as_ptr(),
             width as c_int,
             0,
             height as c_int,
             TJPF_RGB,
-            &mut encoder.output,
+            &mut output,
             &mut len,
             TJSAMP_420,
             quality.clamp(1, 100).into(),
             0,
         )
     };
-    ensure!(
-        status == 0 && !encoder.output.is_null() && len > 0 && len <= isize::MAX as c_ulong,
-        "预览 JPEG 编码失败"
-    );
-    // SAFETY: successful compression initialized len bytes, owned until drop.
-    Ok(unsafe { std::slice::from_raw_parts(encoder.output, len as usize) }.to_vec())
+    if status != 0 || output.is_null() || len == 0 || len > isize::MAX as c_ulong {
+        // SAFETY: tjCompress2 may have allocated a buffer before failing.
+        unsafe {
+            if !output.is_null() {
+                tjFree(output);
+            }
+        }
+        anyhow::bail!("预览 JPEG 编码失败");
+    }
+    // SAFETY: successful compression initialized len bytes in output.
+    let bytes = unsafe { std::slice::from_raw_parts(output, len as usize) }.to_vec();
+    // SAFETY: output is owned by this call and no longer needed after copy.
+    unsafe {
+        tjFree(output);
+    }
+    Ok(bytes)
 }
 
 fn downsample(img: &RgbImage, width: u32, height: u32) -> RgbImage {

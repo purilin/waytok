@@ -39,7 +39,7 @@ struct LiveSession {
 
 struct Stream {
     display: String,
-    source: LiveCapturer,
+    source: Option<LiveCapturer>,
     detector: Option<(Trigger, Detector)>,
 }
 
@@ -63,11 +63,13 @@ async fn live_frame(
     display: String,
     trigger: Option<Trigger>,
     offsets: Option<Vec<MouseOffset>>,
+    runner: State<'_, Runner>,
     live: State<'_, LiveState>,
     cache: State<'_, FrameCache>,
 ) -> Reply<tauri::ipc::Response> {
     // The frontend requests one frame at a time. Move the stream to the
     // worker so starting a task or closing the window never waits on inference.
+    let shared = runner.latest_frame(&display, Duration::from_millis(300));
     let (previous, stop) = {
         let mut session = live.0.lock().unwrap();
         (session.stream.take(), session.stop.clone())
@@ -77,8 +79,8 @@ async fn live_frame(
         let mut stream = match previous {
             Some(stream) if stream.display == display => stream,
             _ => Stream {
-                source: LiveCapturer::open(&display, &stop).map_err(|e| format!("{e:#}"))?,
                 display,
+                source: None,
                 detector: None,
             },
         };
@@ -91,17 +93,34 @@ async fn live_frame(
                 None => None,
             };
         }
-        let img = stream.source.capture(&stop).map_err(|e| format!("{e:#}"))?;
+        let image = match shared {
+            Some(image) => image,
+            None => {
+                if stream.source.is_none() {
+                    stream.source = Some(
+                        LiveCapturer::open(&stream.display, &stop).map_err(|e| format!("{e:#}"))?,
+                    );
+                }
+                Arc::new(
+                    stream
+                        .source
+                        .as_mut()
+                        .unwrap()
+                        .capture(&stop)
+                        .map_err(|e| format!("{e:#}"))?,
+                )
+            }
+        };
         let meta = detect_with_detector(
-            &img,
+            image.as_ref(),
             stream.detector.as_ref().map(|(_, d)| d),
             offsets.as_deref().unwrap_or_default(),
             &stop,
         )
         .map_err(|e| format!("{e:#}"))?;
         let metadata = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
-        let jpeg = encode_preview_jpeg(&img, 1280, 78).map_err(|e| e.to_string())?;
-        Ok((packet(&metadata, &jpeg), Arc::new(img), stream))
+        let jpeg = encode_preview_jpeg(image.as_ref(), 1280, 78).map_err(|e| e.to_string())?;
+        Ok((packet(&metadata, &jpeg), image, stream))
     })
     .await
     .map_err(|e| e.to_string())??;

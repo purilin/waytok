@@ -17,7 +17,10 @@ use std::{
     os::fd::{AsRawFd, RawFd},
     os::unix::net::UnixStream,
     path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        Mutex, TryLockError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -352,11 +355,38 @@ static SHOT_SEQ: AtomicU64 = AtomicU64::new(1);
 const CONTROL_ID: u32 = 4;
 const OUTPUT_ID: u32 = 5;
 
+// Gamescope serializes full-composition screenshots and broadcasts
+// screenshot_taken to every control client. Serializing requests inside this
+// process avoids queueing duplicate captures when Runner and live preview are
+// both active, while keeping each capturer's protocol state independent.
+static CAPTURE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_capture(stop: &AtomicBool) -> Result<std::sync::MutexGuard<'static, ()>> {
+    loop {
+        check(stop)?;
+        match CAPTURE_LOCK.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(err)) => return Ok(err.into_inner()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Nv12Layout {
+    mode: (u32, u32),
+    stride: usize,
+    uv_offset: usize,
+}
+
 pub(crate) struct Capturer {
     stream: UnixStream,
     runtime_dir: PathBuf,
     mode: Option<(u32, u32)>,
     use_nv12: bool,
+    nv12_layout: Option<Nv12Layout>,
+    nv12_failures: u32,
+    nv12_retry_at: Option<Instant>,
 }
 
 impl Capturer {
@@ -380,6 +410,9 @@ impl Capturer {
             runtime_dir,
             mode: None,
             use_nv12: true,
+            nv12_layout: None,
+            nv12_failures: 0,
+            nv12_retry_at: None,
         };
         if let Some(&(name, _)) = globals.get("wl_output") {
             wl_bind(&mut session.stream, name, "wl_output", 1, OUTPUT_ID, io)?;
@@ -402,19 +435,57 @@ impl Capturer {
         Ok((id, op, payload))
     }
 
+    fn nv12_ready(&mut self) -> bool {
+        if self.use_nv12 {
+            return true;
+        }
+        if self.nv12_retry_at.is_some_and(|at| Instant::now() >= at) {
+            self.use_nv12 = true;
+            self.nv12_retry_at = None;
+            return true;
+        }
+        false
+    }
+
+    fn note_nv12_failure(&mut self) {
+        self.use_nv12 = false;
+        self.nv12_failures = self.nv12_failures.saturating_add(1);
+        let shift = self.nv12_failures.saturating_sub(1).min(4);
+        let delay = Duration::from_millis(250u64 << shift);
+        self.nv12_retry_at = Some(Instant::now() + delay);
+    }
+
     pub fn capture(&mut self, stop: &AtomicBool) -> Result<RgbImage> {
-        if self.use_nv12
-            && let Some(mode) = self.mode
+        let _capture_guard = lock_capture(stop)?;
+        if let Some(mode) = self.mode
+            && self.nv12_ready()
         {
+            let cached = self.nv12_layout.filter(|layout| layout.mode == mode);
             let result = self.request("nv12.bin", stop).and_then(|bytes| {
                 ensure!(self.mode == Some(mode), "截图时分辨率变化");
-                decode_nv12(&bytes, mode, stop)
+                if let Some(layout) = cached {
+                    match decode_nv12_with_layout(&bytes, mode, layout, stop) {
+                        Ok(image) => return Ok((image, layout)),
+                        Err(err) => check(stop).map_err(|_| err)?,
+                    }
+                }
+                let layout = probe_nv12_layout(&bytes, mode)?;
+                let image = decode_nv12_with_layout(&bytes, mode, layout, stop)?;
+                Ok((image, layout))
             });
-            if let Ok(image) = result {
-                return Ok(image);
+            match result {
+                Ok((image, layout)) => {
+                    self.use_nv12 = true;
+                    self.nv12_layout = Some(layout);
+                    self.nv12_failures = 0;
+                    self.nv12_retry_at = None;
+                    return Ok(image);
+                }
+                Err(_) => {
+                    check(stop)?;
+                    self.note_nv12_failure();
+                }
             }
-            check(stop)?;
-            self.use_nv12 = false;
         }
         let bytes = self.request("png", stop)?;
         Ok(
@@ -470,43 +541,118 @@ impl Drop for Capturer {
     }
 }
 
-// Gamescope dumps a padded GPU allocation without plane metadata. Validate
-// the limited-range luma and zero padding before trusting the inferred layout.
-fn decode_nv12(data: &[u8], (width, height): (u32, u32), stop: &AtomicBool) -> Result<RgbImage> {
+// Gamescope dumps a padded GPU allocation without plane metadata. Infer the
+// row stride and chroma offset from zero padding, then cache the layout so
+// normal frames skip probing. Content pixels are never assumed to be bright:
+// dark scenes and black borders must not discard the NV12 fast path.
+fn probe_nv12_layout(data: &[u8], mode: (u32, u32)) -> Result<Nv12Layout> {
+    let (width, height) = mode;
     let (w, h) = (width as usize, height as usize);
     ensure!(
         w > 0 && h > 0 && w.is_multiple_of(2) && h.is_multiple_of(2) && w <= data.len() / h,
         "无效的 NV12 尺寸"
     );
-    let stride = [1, 64, 128, 256, 512]
-        .into_iter()
-        .map(|n| w.next_multiple_of(n))
-        .find(|&stride| {
-            stride <= data.len() / h
-                && data[..stride * h]
-                    .chunks_exact(stride)
-                    .all(|row| row[0] >= 16 && row[w - 1] >= 16 && row[w..].iter().all(|&x| x == 0))
-        })
-        .context("无法确定 NV12 行宽")?;
-    let end = stride * h;
-    let first = data[end..]
-        .iter()
-        .position(|&x| x != 0)
-        .context("缺少 NV12 色度平面")?
-        + end;
-    let offset = first & !4095;
+    let mut best: Option<((usize, usize), Nv12Layout)> = None;
+    let mut seen = Vec::new();
+    for align in [1usize, 64, 128, 256, 512, 1024, 2048, 4096] {
+        let stride = w.next_multiple_of(align);
+        if stride > data.len() / h || seen.contains(&stride) {
+            continue;
+        }
+        seen.push(stride);
+        let luma_end = stride * h;
+        let mut zero_luma = 0usize;
+        let mut valid = true;
+        for row in data[..luma_end].chunks_exact(stride) {
+            if row[w..].iter().any(|&x| x != 0) {
+                valid = false;
+                break;
+            }
+            zero_luma += row[..w].iter().filter(|&&x| x == 0).count();
+        }
+        if !valid {
+            continue;
+        }
+        let Some(relative) = data[luma_end..].iter().position(|&x| x != 0) else {
+            continue;
+        };
+        let first = luma_end + relative;
+        let uv_offset = first & !4095;
+        if uv_offset < luma_end {
+            continue;
+        }
+        let Some(uv_size) = stride.checked_mul(h / 2) else {
+            continue;
+        };
+        let Some(end) = uv_offset.checked_add(uv_size) else {
+            continue;
+        };
+        if end > data.len() {
+            continue;
+        }
+        // Padded chroma rows should also leave their tail zeroed.
+        if stride > w
+            && data[uv_offset..end]
+                .chunks_exact(stride)
+                .any(|row| row[w..].iter().any(|&x| x != 0))
+        {
+            continue;
+        }
+        // A smaller stride can swallow real luma and padding as one plane;
+        // prefer the layout with the fewest zero content pixels, then the one
+        // that accounts for the most of the file.
+        let score = (zero_luma, data.len() - end);
+        if best.as_ref().is_none_or(|(current, _)| score < *current) {
+            best = Some((
+                score,
+                Nv12Layout {
+                    mode,
+                    stride,
+                    uv_offset,
+                },
+            ));
+        }
+    }
+    best.map(|(_, layout)| layout).context("无法确定 NV12 行宽")
+}
+
+fn decode_nv12_with_layout(
+    data: &[u8],
+    (width, height): (u32, u32),
+    layout: Nv12Layout,
+    stop: &AtomicBool,
+) -> Result<RgbImage> {
+    ensure!(layout.mode == (width, height), "NV12 布局分辨率不匹配");
+    let (w, h) = (width as usize, height as usize);
+    let uv_size = layout
+        .stride
+        .checked_mul(h / 2)
+        .context("无效的 NV12 尺寸")?;
+    let end = layout
+        .uv_offset
+        .checked_add(uv_size)
+        .context("无效的 NV12 尺寸")?;
     ensure!(
-        offset >= end && data.len() - offset >= end / 2,
-        "无效的 NV12 色度偏移"
+        w > 0
+            && h > 0
+            && w.is_multiple_of(2)
+            && h.is_multiple_of(2)
+            && layout.stride >= w
+            && layout
+                .stride
+                .checked_mul(h)
+                .is_some_and(|len| len <= data.len())
+            && end <= data.len(),
+        "无效的 NV12 布局"
     );
-    let uv = &data[offset..];
+    let uv = &data[layout.uv_offset..];
     let mut img = RgbImage::new(width, height);
     for (y, out) in img.as_mut().chunks_exact_mut(w * 3).enumerate() {
         if y % 64 == 0 {
             check(stop)?;
         }
-        let luma = &data[y * stride..][..w];
-        let chroma = &uv[(y / 2) * stride..][..w];
+        let luma = &data[y * layout.stride..][..w];
+        let chroma = &uv[(y / 2) * layout.stride..][..w];
         for ((pair, ys), c) in out
             .as_chunks_mut::<6>()
             .0
@@ -528,6 +674,12 @@ fn decode_nv12(data: &[u8], (width, height): (u32, u32), stop: &AtomicBool) -> R
         }
     }
     Ok(img)
+}
+
+#[cfg(test)]
+fn decode_nv12(data: &[u8], mode: (u32, u32), stop: &AtomicBool) -> Result<RgbImage> {
+    let layout = probe_nv12_layout(data, mode)?;
+    decode_nv12_with_layout(data, mode, layout, stop)
 }
 
 /// Query `wl_output::mode` (current mode) for pointer coordinate scaling when
@@ -1947,6 +2099,56 @@ mod tests {
             bytes.pop();
             assert!(decode_nv12(&bytes, (2, 2), &stop).is_err());
         }
+    }
+
+    #[test]
+    fn nv12_probe_accepts_dark_edges_and_padded_stride() {
+        let stop = AtomicBool::new(false);
+        let stride = 64;
+        let mut bytes = vec![0; 4096 + stride];
+        bytes[..4].copy_from_slice(&[0, 16, 235, 5]);
+        bytes[stride..stride + 4].copy_from_slice(&[5, 81, 81, 0]);
+        bytes[4096..4100].fill(128);
+        let layout = probe_nv12_layout(&bytes, (4, 2)).unwrap();
+        assert_eq!(
+            layout,
+            Nv12Layout {
+                mode: (4, 2),
+                stride,
+                uv_offset: 4096,
+            }
+        );
+        let image = decode_nv12_with_layout(&bytes, (4, 2), layout, &stop).unwrap();
+        assert_eq!(image.dimensions(), (4, 2));
+        assert_eq!(image.get_pixel(0, 0).0, [0; 3]);
+        assert_eq!(image.get_pixel(2, 0).0, [255; 3]);
+        assert_eq!(image.get_pixel(3, 1).0, [0; 3]);
+    }
+
+    #[test]
+    fn nv12_failure_backs_off_and_retries() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let mut capturer = Capturer {
+            stream,
+            runtime_dir: test_temp_dir("retry"),
+            mode: Some((4, 2)),
+            use_nv12: true,
+            nv12_layout: None,
+            nv12_failures: 0,
+            nv12_retry_at: None,
+        };
+        assert!(capturer.nv12_ready());
+        capturer.note_nv12_failure();
+        assert!(!capturer.use_nv12);
+        assert!(!capturer.nv12_ready());
+        capturer.nv12_retry_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(capturer.nv12_ready());
+        assert!(capturer.use_nv12);
+        capturer.note_nv12_failure();
+        let first_retry = capturer.nv12_retry_at.unwrap();
+        capturer.note_nv12_failure();
+        assert!(capturer.nv12_retry_at.unwrap() > first_retry);
+        fs::remove_dir_all(&capturer.runtime_dir).unwrap();
     }
 
     #[test]

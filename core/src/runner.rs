@@ -168,10 +168,18 @@ impl Status {
     }
 }
 
+#[derive(Clone)]
+struct LatestFrame {
+    display: String,
+    image: Arc<RgbImage>,
+    captured_at: Instant,
+}
+
 #[derive(Clone, Default)]
 pub struct Runner {
     state: Arc<Mutex<Status>>,
     pub cancel: Arc<AtomicBool>,
+    latest: Arc<Mutex<Option<LatestFrame>>>,
 }
 
 fn compile_detectors(task: &Task) -> Result<HashMap<Vec<usize>, Detector>> {
@@ -243,17 +251,23 @@ struct ExecCtx<'a> {
 }
 
 impl ExecCtx<'_> {
-    fn capture(&mut self) -> Result<RgbImage> {
+    fn capture(&mut self) -> Result<Arc<RgbImage>> {
         self.session.verify()?;
         if self.capturer.is_none() {
             self.capturer = Some(desktop::LiveCapturer::open(self.display, self.stop)?);
         }
-        self.capturer.as_mut().unwrap().capture(self.stop)
+        let image = Arc::new(self.capturer.as_mut().unwrap().capture(self.stop)?);
+        *self.runner.latest.lock().unwrap() = Some(LatestFrame {
+            display: self.display.to_owned(),
+            image: image.clone(),
+            captured_at: Instant::now(),
+        });
+        Ok(image)
     }
 
     fn ensure_frame<'f>(
         &mut self,
-        current_frame: &'f mut Option<RgbImage>,
+        current_frame: &'f mut Option<Arc<RgbImage>>,
         frame_size: &mut Option<(u32, u32)>,
     ) -> Result<&'f RgbImage> {
         if current_frame.is_none() {
@@ -261,12 +275,12 @@ impl ExecCtx<'_> {
             *frame_size = Some(frame.dimensions());
             *current_frame = Some(frame);
         }
-        Ok(current_frame.as_ref().unwrap())
+        Ok(current_frame.as_ref().unwrap().as_ref())
     }
 
     fn ensure_frame_size(
         &mut self,
-        current_frame: &mut Option<RgbImage>,
+        current_frame: &mut Option<Arc<RgbImage>>,
         frame_size: &mut Option<(u32, u32)>,
     ) -> Result<(u32, u32)> {
         if let Some(size) = *frame_size {
@@ -279,7 +293,7 @@ impl ExecCtx<'_> {
     fn detect(
         &mut self,
         detector: &Detector,
-        current_frame: &mut Option<RgbImage>,
+        current_frame: &mut Option<Arc<RgbImage>>,
         frame_size: &mut Option<(u32, u32)>,
     ) -> Result<Option<Hit>> {
         let frame = self.ensure_frame(current_frame, frame_size)?;
@@ -303,7 +317,7 @@ fn execute_steps(
     ctx: &mut ExecCtx<'_>,
     actions: &[Action],
     path: &mut Vec<usize>,
-    current_frame: &mut Option<RgbImage>,
+    current_frame: &mut Option<Arc<RgbImage>>,
     frame_size: &mut Option<(u32, u32)>,
     active_hit: &mut Option<Hit>,
     did_act: &mut bool,
@@ -511,6 +525,12 @@ impl Runner {
     pub fn status(&self) -> Status {
         self.state.lock().unwrap().clone()
     }
+    pub fn latest_frame(&self, display: &str, max_age: Duration) -> Option<Arc<RgbImage>> {
+        let latest = self.latest.lock().unwrap();
+        let latest = latest.as_ref()?;
+        (latest.display == display && latest.captured_at.elapsed() <= max_age)
+            .then(|| latest.image.clone())
+    }
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::Release)
     }
@@ -520,6 +540,7 @@ impl Runner {
         ensure!(!s.running, "请先停止当前任务");
         let session = desktop::SessionGuard::acquire(&task.display)?;
         self.cancel.store(false, Ordering::Release);
+        *self.latest.lock().unwrap() = None;
         *s = Status {
             running: true,
             name: task.name.clone(),
@@ -708,7 +729,7 @@ mod tests {
             &mut ctx,
             &task.actions,
             &mut path,
-            &mut Some(RgbImage::new(1, 1)),
+            &mut Some(Arc::new(RgbImage::new(1, 1))),
             &mut None,
             &mut None,
             &mut did_act,
@@ -722,6 +743,36 @@ mod tests {
         assert_eq!(status.completed_steps[0], [0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(status.completed_steps.len(), 4);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn latest_frame_is_shared_only_for_matching_display_and_fresh_age() {
+        let runner = Runner::default();
+        let image = Arc::new(RgbImage::from_pixel(2, 2, Rgb([1, 2, 3])));
+        *runner.latest.lock().unwrap() = Some(LatestFrame {
+            display: "gamescope-0".into(),
+            image: image.clone(),
+            captured_at: Instant::now() - Duration::from_secs(1),
+        });
+        assert!(
+            runner
+                .latest_frame("gamescope-0", Duration::from_millis(100))
+                .is_none()
+        );
+        assert!(
+            runner
+                .latest_frame("wayland-0", Duration::from_secs(5))
+                .is_none()
+        );
+        *runner.latest.lock().unwrap() = Some(LatestFrame {
+            display: "gamescope-0".into(),
+            image: image.clone(),
+            captured_at: Instant::now(),
+        });
+        let shared = runner
+            .latest_frame("gamescope-0", Duration::from_secs(5))
+            .unwrap();
+        assert!(Arc::ptr_eq(&shared, &image));
     }
 
     #[test]
