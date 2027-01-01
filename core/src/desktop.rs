@@ -92,6 +92,64 @@ pub fn capture(display: &str) -> Result<RgbImage> {
     Ok(image::load_from_memory_with_format(&out.stdout, image::ImageFormat::Pnm)?.into_rgb8())
 }
 struct Registry(Option<u32>);
+
+struct SyncDone(bool);
+use wayland_client::protocol::wl_callback::{self, WlCallback};
+impl Dispatch<WlCallback, ()> for SyncDone {
+    fn event(
+        state: &mut Self,
+        _: &WlCallback,
+        _: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.0 = true;
+    }
+}
+
+// A compositor may stop responding while its socket remains open.
+fn sync(connection: &Connection, stop: &AtomicBool) -> Result<()> {
+    let queue = connection.new_event_queue::<SyncDone>();
+    connection.display().sync(&queue.handle(), ());
+    connection.flush()?;
+    wait_for_sync(connection, queue, stop)
+}
+fn wait_for_sync(
+    connection: &Connection,
+    mut queue: wayland_client::EventQueue<SyncDone>,
+    stop: &AtomicBool,
+) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let mut state = SyncDone(false);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !state.0 {
+        check(stop)?;
+        ensure!(Instant::now() < deadline, "Wayland 会话响应超时");
+        if let Some(guard) = connection.prepare_read() {
+            let mut fd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // The read guard keeps the socket alive during this bounded poll.
+            match unsafe { libc::poll(&mut fd, 1, 30) } {
+                -1 => {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::Interrupted {
+                        return Err(err.into());
+                    }
+                }
+                0 => continue,
+                _ => {
+                    guard.read()?;
+                }
+            }
+        }
+        queue.dispatch_pending(&mut state)?;
+    }
+    Ok(())
+}
 impl Dispatch<wl_registry::WlRegistry, ()> for Registry {
     fn event(
         s: &mut Self,
@@ -118,17 +176,18 @@ pub struct Mouse {
     pointer: Pointer,
 }
 impl Mouse {
-    pub fn open(display: &str) -> Result<Self> {
+    pub fn open(display: &str, stop: &AtomicBool) -> Result<Self> {
         ensure!(valid(display), "会话名称无效");
         let connection = Connection::from_socket(UnixStream::connect(runtime()?.join(display))?)?;
         let mut queue = connection.new_event_queue::<Registry>();
         let qh = queue.handle();
         let reg = connection.display().get_registry(&qh, ());
         let mut globals = Registry(None);
-        queue.roundtrip(&mut globals)?;
+        sync(&connection, stop)?;
+        queue.dispatch_pending(&mut globals)?;
         let manager: Manager = reg.bind(globals.0.context("此会话不支持虚拟鼠标")?, 1, &qh, ());
         let pointer = manager.create_virtual_pointer(None, &qh, ());
-        connection.roundtrip()?;
+        sync(&connection, stop)?;
         Ok(Self {
             connection,
             pointer,
@@ -145,7 +204,7 @@ impl Mouse {
         let p = &self.pointer;
         p.motion_absolute(now(), x, y, w, h);
         p.frame();
-        self.connection.roundtrip()?;
+        sync(&self.connection, stop)?;
         let code = match button {
             Button::Left | Button::Double => 272,
             Button::Right => 273,
@@ -161,7 +220,7 @@ impl Mouse {
             p.frame();
             p.button(now(), code, ButtonState::Released);
             p.frame();
-            self.connection.roundtrip()?;
+            sync(&self.connection, stop)?;
         }
         Ok(())
     }
@@ -288,6 +347,24 @@ pub fn save_frame(display: &str, path: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unresponsive_compositor_is_cancellable() {
+        let (client, _silent_server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let stop = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(45));
+                stop.store(true, Ordering::Release)
+            });
+            assert_eq!(
+                wait_for_sync(&connection, connection.new_event_queue(), &stop)
+                    .unwrap_err()
+                    .to_string(),
+                "已停止"
+            );
+        });
+    }
     #[test]
     fn offsets_do_not_wrap() {
         let hit = Hit {

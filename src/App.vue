@@ -60,7 +60,7 @@ async function remove() {
   if(!await ask('删除「'+saved.value.name+'」和未保存的修改？')) return
   await guard(async()=>{
     const items=list.value.filter(t=>t.id!==task.value.id)
-    await invoke('save',{items})
+    await invoke('save',{items,expected:list.value})
     list.value=items
     load(items[0])
   })
@@ -81,7 +81,7 @@ async function commit(run) {
   await guard(async()=>{
     const snapshot=JSON.parse(JSON.stringify(task.value))
     const items=saved.value?list.value.map(t=>t.id===snapshot.id?snapshot:t):[snapshot,...list.value]
-    await invoke('save',{items})
+    await invoke('save',{items,expected:list.value})
     list.value=items
     baseline.value=JSON.stringify(snapshot)
     if(run) {

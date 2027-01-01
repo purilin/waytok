@@ -117,7 +117,7 @@ impl Runner {
         wait(t.delay, stop)?;
         let detector = Detector::new(&t.trigger)?;
         let mouse = if t.actions.iter().any(|a| matches!(a, Action::Mouse { .. })) {
-            Some(Mouse::open(&t.display)?)
+            Some(Mouse::open(&t.display, stop)?)
         } else {
             None
         };

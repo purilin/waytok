@@ -42,29 +42,11 @@ fn path(app: &tauri::AppHandle) -> Reply<PathBuf> {
 }
 #[tauri::command]
 fn tasks(app: tauri::AppHandle) -> Reply<Vec<Task>> {
-    match fs::read(path(&app)?) {
-        Ok(data) => serde_json::from_slice(&data).map_err(|e| format!("读取任务失败 {e}")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
-        Err(e) => Err(e.to_string()),
-    }
+    waytok_core::store::load(&path(&app)?).map_err(|e| format!("{e:#}"))
 }
 #[tauri::command]
-fn save(app: tauri::AppHandle, items: Vec<Task>) -> Reply<()> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    let file = path(&app)?;
-    let temp = file.with_extension(format!("{}.tmp", std::process::id()));
-    let data = serde_json::to_vec_pretty(&items).map_err(|e| e.to_string())?;
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&temp)
-        .map_err(|e| e.to_string())?;
-    f.write_all(&data)
-        .and_then(|_| f.sync_all())
-        .and_then(|_| fs::rename(temp, file))
-        .map_err(|e| e.to_string())
+fn save(app: tauri::AppHandle, expected: Vec<Task>, items: Vec<Task>) -> Reply<()> {
+    waytok_core::store::save(&path(&app)?, &expected, &items).map_err(|e| format!("{e:#}"))
 }
 fn main() {
     let runner = Runner::default();
