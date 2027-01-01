@@ -23,6 +23,7 @@ async function scenario() {
   let started = null
   let inspected = null
   const inspectCalls = []
+  let liveRequest
   let liveFrames = 0
   let liveStops = 0
   const bytes = Uint8Array.from(atob(canvas.toDataURL('image/jpeg').split(',')[1]), c => c.charCodeAt(0))
@@ -67,8 +68,12 @@ async function scenario() {
           }
         case 'live_frame': {
           liveFrames++
+          liveRequest = args
+          const x = 350 + liveFrames % 10
+          const hit = args.trigger ? {x: x + 50, y: 300, score: 0.96, bbox: {x, y: 260, width: 100, height: 80}} : null
           const meta = new TextEncoder().encode(JSON.stringify({
-            width: 500, height: 400, targets: [], hits: [], note: '', elapsed_ms: 0,
+            width: 500, height: 400, hit, hits: hit ? [hit] : [], note: '', elapsed_ms: 0,
+            targets: hit ? [{step: 1, position: [410, 300]}, {step: 3, position: null}] : [],
           }))
           const data = new Uint8Array(4 + meta.length + bytes.length)
           new DataView(data.buffer).setUint32(0, meta.length, true)
@@ -296,20 +301,26 @@ async function scenario() {
     throw new Error('expected 4 mouse offset inputs restored, got ' + offsetsRestored.length)
   }
 
-  const beforeDetectCalls = inspectCalls.length
+  const beforePreview = liveFrames
   await click('预览检测', document.querySelector('.trigger-fields'))
-  await waitFor(() => inspectCalls.length > beforeDetectCalls, 'preview inspect call')
+  await waitFor(() => liveFrames >= beforePreview + 3 && liveRequest?.trigger, 'live trigger preview during run')
   if (
-    inspected?.display !== 'wayland-2' ||
-    JSON.stringify(inspected.offsets) !==
+    liveRequest?.display !== 'wayland-2' ||
+    JSON.stringify(liveRequest.offsets) !==
       JSON.stringify([
         { step: 1, dx: 10, dy: 0 },
         { step: 3, dx: -401, dy: 0 },
       ])
   ) {
-    throw new Error('unexpected preview request: ' + JSON.stringify(inspected))
+    throw new Error('unexpected preview request: ' + JSON.stringify(liveRequest))
   }
-  await waitFor(() => document.querySelector('.hit-bbox'), '.hit-bbox overlay')
+  const box = await waitFor(() => document.querySelector('.hit-bbox'), '.hit-bbox overlay')
+  const initialLeft = box.style.left
+  await waitFor(() => box.isConnected && box.style.left !== initialLeft, 'moving target overlay')
+  await click('实时叠加检测')
+  await waitFor(() => !document.querySelector('.hit-bbox'), 'hide live overlays')
+  await click('实时叠加检测')
+  await waitFor(() => document.querySelector('.hit-bbox'), 'restore live overlays')
   const targetMarker = await waitFor(() => document.querySelector('.target-marker'), '.target-marker')
   const inspector = document.querySelector('.preview-inspector')
   if (targetMarker.textContent.trim() !== '1' || !inspector?.innerText.includes('偏移超出画面')) {

@@ -65,15 +65,11 @@ async fn live_frame(
     offsets: Option<Vec<MouseOffset>>,
     live: State<'_, LiveState>,
     cache: State<'_, FrameCache>,
-    runner: State<'_, Runner>,
 ) -> Reply<tauri::ipc::Response> {
     // The frontend requests one frame at a time. Move the stream to the
     // worker so starting a task or closing the window never waits on inference.
     let (previous, stop) = {
         let mut session = live.0.lock().unwrap();
-        if runner.status().running {
-            return Err("任务运行中，实时预览已暂停".into());
-        }
         (session.stream.take(), session.stop.clone())
     };
     let cancel = stop.clone();

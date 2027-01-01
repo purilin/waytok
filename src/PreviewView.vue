@@ -227,7 +227,7 @@ const mousePoints = computed(() => {
 let wantsLive = true
 const visible = ref(!document.hidden)
 const canStream = computed(() =>
-  Boolean(props.active && visible.value && props.online && props.display && !props.running),
+  Boolean(props.active && visible.value && props.online && props.display),
 )
 const { live, fps, freezing, start, stop } = useLivePreview(frame, () => {
   const trigger = overlay.value && canDetectTrigger(activeTrigger.value) ? activeTrigger.value : null
@@ -285,6 +285,13 @@ watch([canStream, () => props.display], ([enabled, display], [, previousDisplay]
     clearTimeout(debounceTimer)
     stop(false)
   } else if (wantsLive && mode.value === 'detect' && !sourceImagePath.value) startLive()
+})
+
+// Starting a task releases the preview source. Users can explicitly
+// reopen it during execution by entering the view or pressing Live.
+watch(() => props.running, (running) => {
+  if (running) stop(false)
+  else if (wantsLive && mode.value === 'detect' && !sourceImagePath.value) startLive()
 })
 
 function visibilityChanged() {
@@ -451,6 +458,11 @@ async function detectCurrent() {
 }
 
 async function captureForMode(targetMode = 'detect', step) {
+  if (targetMode === 'detect' && canStream.value) {
+    overlay.value = true
+    startLive()
+    return
+  }
   if (targetMode === 'mouse' && !step) return
   mouseStep.value = step || null
   setMode(targetMode)
@@ -701,7 +713,10 @@ const sourceLabel = computed(() => {
 const modeHint = computed(() => {
   if (freezing.value) return '正在加载原始画面…'
   if (mode.value === 'mouse') return '点击画面设置鼠标步骤的固定坐标，按 Esc 取消'
-  if (live.value) return '滚轮缩放画面。选点、取色或框选时自动定格为原图。'
+  if (live.value) return overlay.value && canDetectTrigger(activeTrigger.value)
+    ? '正在逐帧检测，命中后自动标注目标。滚轮可缩放画面。'
+    : '实时画面。选择检测条件并开启「实时叠加检测」可标注目标。'
+  if (props.running && mode.value === 'detect') return '任务运行中，点击「实时预览」可继续查看画面和检测结果。'
   if (mode.value === 'roi') return '在画面上拖动框选检测区域，松手后立即生效并重新检测（Esc 取消）'
   if (mode.value === 'crop') return '在画面上拖动框选模板图片，松手后点击保存（Esc 取消）'
   if (mode.value === 'pick') {
@@ -753,7 +768,7 @@ defineExpose({
             type="button"
             :class="{ active: mode === 'detect' }"
             :disabled="detecting"
-            @click="setMode('detect')"
+            @click="canStream && !sourceImagePath ? startLive() : setMode('detect')"
           >
             <ScanSearch />查看与检测
           </button>
@@ -1002,7 +1017,8 @@ defineExpose({
           </Transition>
         </div>
         <div v-if="frame" class="zoom-tools">
-          <span v-if="live" class="fps">{{ fps }} FPS</span>
+          <span v-if="live" class="fps">实时 · {{ fps || "…" }} FPS</span>
+          <span v-else>已定格</span>
           <button type="button" aria-label="缩小" :disabled="zoom <= 1" @click="zoomBy(0.8)"><ZoomOut /></button>
           <button type="button" title="按原图尺寸显示" @click="zoomBy(frame.width / photo.clientWidth)">100%</button>
           <button type="button" aria-label="放大" :disabled="zoom >= 16" @click="zoomBy(1.25)"><ZoomIn /></button>
