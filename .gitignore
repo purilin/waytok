@@ -5,3 +5,4 @@ src-tauri/gen/
 result
 *.onnx
 .env*
+src-tauri/icons/icon.png
