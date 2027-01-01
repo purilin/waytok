@@ -13,7 +13,7 @@
       { "title": "Waytok", "width": 1200, "height": 840, "minWidth": 760, "minHeight": 580 }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost",
+      "csp": "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost",
       "capabilities": [
         { "identifier": "main", "windows": ["main"], "permissions": ["core:default", "core:window:allow-destroy", "dialog:allow-open"] }
       ]

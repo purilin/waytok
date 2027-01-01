@@ -1,4 +1,5 @@
 <script setup>
+import { useLivePreview } from './livePreview'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
@@ -9,7 +10,7 @@ import {
   Focus,
   Crop,
   Crosshair,
-  RefreshCw,
+  Play, Pause, ZoomIn, ZoomOut, Maximize,
   Check,
   X,
   Palette,
@@ -33,7 +34,8 @@ const props = defineProps({
   task: { type: Object, required: true },
   display: { type: String, default: '' },
   selectedTriggerId: { type: String, default: '' },
-  initialMode: { type: String, default: 'detect' },
+  active: Boolean,
+  online: Boolean,
   busy: { type: Boolean, default: false },
   dynamicFromPreview: { type: Boolean, default: false },
   running: { type: Boolean, default: false },
@@ -50,20 +52,20 @@ const emit = defineEmits([
 ])
 
 const frame = defineModel('frame', { default: null })
-const mode = ref(props.initialMode || 'detect')
+const mode = ref('detect')
+const mouseStep = ref(null)
 const photo = ref(null)
 const sourceImagePath = ref('')
 const detecting = ref(false)
 const waitForSwitch = ref(false)
 const countdown = ref(0)
-const autoRefresh = ref(false)
+const overlay = ref(true)
 
 const hover = ref(null)
 const drag = ref(null)
 const draftBox = ref(null)
 const cropError = ref('')
 
-let autoTimer = null
 let debounceTimer = null
 let sampleCanvas = null
 let sampleCtx = null
@@ -121,13 +123,6 @@ function sliderPct(val, min, max) {
 }
 
 watch(
-  () => props.initialMode,
-  (nextMode) => {
-    if (nextMode) setMode(nextMode)
-  },
-)
-
-watch(
   activeEntry,
   (entry) => {
     const nextId = entry?.id || ''
@@ -156,15 +151,15 @@ watch(
     return [t.threshold, t.tolerance, t.mode, t.confidence, t.hex, t.x, t.y]
   },
   (next, prev) => {
-    if (!next || !prev) return
-    if (!frame.value || drag.value || mode.value === 'crop') return
+    if (!next || !prev || live.value || !props.active || mode.value !== 'detect' || detecting.value) return
+    if (!frame.value || drag.value) return
     if (!canDetectTrigger(activeTrigger.value)) return
     const changed = next.some((v, idx) => v !== prev[idx])
     if (!changed) return
 
     clearTimeout(debounceTimer)
     debounceTimer = setTimeout(() => {
-      if (!frame.value || detecting.value || drag.value) return
+      if (!frame.value || detecting.value || drag.value || live.value || !props.active || mode.value !== 'detect') return
       if (!canDetectTrigger(activeTrigger.value)) return
       runInspect({ reuseFrame: true, skipTrigger: false, silent: true })
     }, 220)
@@ -174,46 +169,136 @@ watch(
 watch(frame, (val) => {
   if (!val) {
     sourceImagePath.value = ''
+    hover.value = null
     draftBox.value = null
   }
 })
 
-watch(
-  () => props.running,
-  (isRunning) => {
-    if (isRunning && autoRefresh.value) {
-      autoRefresh.value = false
-    }
-  },
-)
+const zoom = ref(1)
+const viewport = ref(null)
+const bounds = ref({ width: 0, height: 0 })
+const resizeObserver = new ResizeObserver(([entry]) => { bounds.value = entry.contentRect })
+onMounted(() => resizeObserver.observe(viewport.value))
+onUnmounted(() => resizeObserver.disconnect())
 
-watch(autoRefresh, (enabled) => {
-  clearInterval(autoTimer)
-  autoTimer = null
-  if (!enabled) return
-  autoTimer = setInterval(() => {
-    if (detecting.value || drag.value || props.running || !props.display) return
-    runInspect({ reuseFrame: false, silent: true })
-  }, 1500)
+const stageStyle = computed(() => {
+  if (!frame.value) return {}
+  const { width, height } = frame.value
+  const fit = Math.min(1, bounds.value.width / width, bounds.value.height / height)
+  return { width: width * fit * zoom.value + 'px', height: height * fit * zoom.value + 'px' }
 })
 
-function onWindowKeydown(e) {
-  if (e.key === 'Escape' && mode.value !== 'detect') {
-    e.stopPropagation()
-    setMode('detect')
+async function zoomBy(factor, event) {
+  const el = viewport.value
+  if (!el || !photo.value || drag.value) return
+  const rect = el.getBoundingClientRect()
+  const x = event?.clientX ?? rect.left + rect.width / 2
+  const y = event?.clientY ?? rect.top + rect.height / 2
+  const before = photo.value.getBoundingClientRect()
+  hover.value = null
+  zoom.value = Math.max(1, Math.min(16, zoom.value * factor))
+  await nextTick()
+  const after = photo.value?.getBoundingClientRect()
+  if (!after || !before.width || !before.height) return
+  el.scrollLeft += after.left + (x - before.left) * after.width / before.width - x
+  el.scrollTop += after.top + (y - before.top) * after.height / before.height - y
+}
+
+const picking = computed(() => mode.value === 'pick' || mode.value === 'mouse')
+const loupeCanvas = ref(null)
+const mousePoints = computed(() => {
+  const points = []
+  function walk(steps, prefix = '') {
+    steps?.forEach((step, i) => {
+      const label = prefix + (i + 1)
+      if (step.kind === 'mouse' && step.target === 'point') {
+        points.push({ label, x: Number(step.x), y: Number(step.y) })
+      }
+      walk(step.then, label + '.')
+      walk(step.otherwise, label + ' 否则 ')
+      walk(step.onTimeout || step.on_timeout, label + ' 超时 ')
+      walk(step.steps, label + '.')
+    })
   }
+  walk(props.task.actions)
+  return points
+})
+
+let wantsLive = true
+const visible = ref(!document.hidden)
+const canStream = computed(() =>
+  Boolean(props.active && visible.value && props.online && props.display && !props.running),
+)
+const { live, fps, freezing, start, stop } = useLivePreview(frame, () => {
+  const trigger = overlay.value && canDetectTrigger(activeTrigger.value) ? activeTrigger.value : null
+  return { display: props.display, trigger, offsets: trigger ? buildOffsets() : [] }
+}, (err) => emit('error', err))
+
+watch([hover, loupeCanvas, freezing], () => {
+  const img = photo.value
+  if (!loupeCanvas.value || !hover.value || !img?.naturalWidth || freezing.value) return
+  const ctx = loupeCanvas.value.getContext('2d')
+  const { sx, sy } = imageScale(img)
+  const { x, y } = hover.value
+  ctx.clearRect(0, 0, 15, 15)
+  ctx.imageSmoothingEnabled = false
+  ctx.drawImage(img, (x - 7) * sx, (y - 7) * sy, 15 * sx, 15 * sy, 0, 0, 15, 15)
+}, { flush: 'post' })
+
+function startLive() {
+  if (!canStream.value || detecting.value) return
+  wantsLive = true
+  setMode('detect')
+  sourceImagePath.value = ''
+  clearTimeout(debounceTimer)
+  start()
+}
+
+function pauseLive() {
+  return stop(true)
+}
+
+function freeze() {
+  wantsLive = false
+  return pauseLive()
+}
+
+function escape() {
+  if (mode.value === 'detect') return false
+  setMode('detect')
+  return true
+}
+
+watch([canStream, () => props.display], ([enabled, display], [, previousDisplay]) => {
+  if (display !== previousDisplay) {
+    sourceImagePath.value = ''
+    wantsLive = true
+    stop(false)
+    zoom.value = 1
+  }
+  if (!props.active || display !== previousDisplay) {
+    if (!props.active && !sourceImagePath.value) wantsLive = true
+    escape()
+    hover.value = null
+  }
+  if (!enabled) {
+    clearTimeout(debounceTimer)
+    stop(false)
+  } else if (wantsLive && mode.value === 'detect' && !sourceImagePath.value) startLive()
+})
+
+function visibilityChanged() {
+  visible.value = !document.hidden
 }
 
 onMounted(() => {
-  window.addEventListener('keydown', onWindowKeydown, true)
+  document.addEventListener('visibilitychange', visibilityChanged)
+  if (wantsLive && canStream.value) startLive()
 })
 
 onUnmounted(() => {
-  clearInterval(autoTimer)
   clearTimeout(debounceTimer)
-  autoTimer = null
-  debounceTimer = null
-  window.removeEventListener('keydown', onWindowKeydown, true)
+  document.removeEventListener('visibilitychange', visibilityChanged)
 })
 
 function normalizeModeForTrigger() {
@@ -227,6 +312,10 @@ function normalizeModeForTrigger() {
 }
 
 function setMode(nextMode) {
+  drag.value = null
+  hover.value = null
+  if (nextMode !== 'mouse') mouseStep.value = null
+  if (nextMode !== 'detect') freeze()
   if (nextMode === 'roi' && !canRoi.value) {
     mode.value = 'detect'
     return
@@ -285,6 +374,7 @@ async function runInspect({
     return
   }
 
+  const display = props.display
   const trig = activeTrigger.value
   const shouldDetect = !skipTrigger && canDetectTrigger(trig)
   const offsets = shouldDetect ? buildOffsets() : []
@@ -292,14 +382,17 @@ async function runInspect({
   detecting.value = true
   emit('busy', true)
   try {
+    wantsLive = false
+    await stop(false)
     if (!reuseFrame && !imagePath && waitForSwitch.value && !silent) {
       for (countdown.value = 3; countdown.value > 0; countdown.value--) {
         await new Promise((resolve) => setTimeout(resolve, 1000))
       }
     }
 
+    if (display !== props.display) return
     const payload = {
-      display: props.display || '',
+      display,
       trigger: shouldDetect ? trig : null,
       offsets,
     }
@@ -307,6 +400,7 @@ async function runInspect({
     if (imagePath) payload.imagePath = imagePath
 
     const result = await invoke('inspect', payload)
+    if (display !== props.display) return
     frame.value = result
     cropError.value = ''
 
@@ -319,32 +413,32 @@ async function runInspect({
       emit('palette-extracted', { palette: result.palette, imageEl: photo.value })
     }
   } catch (err) {
-    if (autoRefresh.value) autoRefresh.value = false
     if (!silent) emit('error', err)
   } finally {
     countdown.value = 0
     detecting.value = false
     emit('busy', false)
+    if (display !== props.display && wantsLive && canStream.value) startLive()
   }
 }
 
 async function captureLive() {
   sourceImagePath.value = ''
-  const skipTrigger = mode.value === 'crop' || mode.value === 'pick'
+  const skipTrigger = mode.value !== 'detect'
   await runInspect({ reuseFrame: false, skipTrigger })
 }
 
 async function openLocalImage() {
   if (detecting.value) return
   try {
+    await freeze()
     const file = await open({
       filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'] }],
     })
     if (!file) return
     const path = Array.isArray(file) ? file[0] : file
     sourceImagePath.value = path
-    autoRefresh.value = false
-    await runInspect({ imagePath: path, skipTrigger: mode.value === 'crop' || mode.value === 'pick' })
+    await runInspect({ imagePath: path, skipTrigger: mode.value !== 'detect' })
   } catch (err) {
     emit('error', err)
   }
@@ -352,28 +446,30 @@ async function openLocalImage() {
 
 async function detectCurrent() {
   if (!frame.value) return
-  if (mode.value === 'crop') {
-    mode.value = 'detect'
-    draftBox.value = null
-  }
+  setMode('detect')
   await runInspect({ reuseFrame: true, skipTrigger: false })
 }
 
-async function captureForMode(targetMode) {
-  setMode(targetMode || 'detect')
-  if (!frame.value && props.display) {
-    await runInspect({
-      reuseFrame: false,
-      skipTrigger: targetMode === 'crop' || targetMode === 'pick',
-    })
+async function captureForMode(targetMode = 'detect', step) {
+  if (targetMode === 'mouse' && !step) return
+  mouseStep.value = step || null
+  setMode(targetMode)
+  if (targetMode !== 'detect') await pauseLive()
+  if (mode.value !== targetMode) return
+  if ((!frame.value || (frame.value.url?.startsWith('blob:') && !live.value)) && props.display) {
+    await runInspect({ skipTrigger: targetMode !== 'detect' })
   } else if (frame.value && targetMode === 'detect' && canDetectTrigger(activeTrigger.value)) {
-    await runInspect({ reuseFrame: true, skipTrigger: false })
+    await runInspect({ reuseFrame: true })
   }
+}
+
+function imageScale(img) {
+  return { sx: img.naturalWidth / frame.value.width, sy: img.naturalHeight / frame.value.height }
 }
 
 function sampleHexAt(x, y) {
   const img = photo.value
-  if (!img || !img.complete || !img.naturalWidth) return null
+  if (!img?.complete || !img.naturalWidth) return null
   try {
     if (!sampleCanvas) {
       sampleCanvas = document.createElement('canvas')
@@ -382,7 +478,8 @@ function sampleHexAt(x, y) {
       sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently: true })
     }
     if (!sampleCtx) return null
-    sampleCtx.drawImage(img, x, y, 1, 1, 0, 0, 1, 1)
+    const { sx, sy } = imageScale(img)
+    sampleCtx.drawImage(img, Math.floor(x * sx), Math.floor(y * sy), 1, 1, 0, 0, 1, 1)
     const [r, g, b] = sampleCtx.getImageData(0, 0, 1, 1).data
     return (
       '#' +
@@ -401,6 +498,7 @@ function onPointerDown(e) {
   if (mode.value === 'roi' && !canRoi.value) return
   if (mode.value === 'crop' && !canCrop.value) return
 
+  pauseLive()
   if (e.isTrusted) {
     try {
       e.currentTarget.setPointerCapture(e.pointerId)
@@ -423,7 +521,8 @@ function onPointerMove(e) {
   hover.value = {
     x: pt.x,
     y: pt.y,
-    hex: sampleHexAt(pt.x, pt.y),
+    hex: freezing.value ? null : sampleHexAt(pt.x, pt.y),
+    left: e.clientX > viewport.value.getBoundingClientRect().left + viewport.value.clientWidth / 2,
   }
 
   if (drag.value?.id === e.pointerId) {
@@ -463,7 +562,15 @@ function onPointerLeave() {
 }
 
 async function onImageClick(e) {
-  if (mode.value !== 'pick' || !canPick.value || !frame.value || !activeTrigger.value || detecting.value) {
+  if (freezing.value || detecting.value || !frame.value) return
+  if (mode.value === 'mouse' && mouseStep.value) {
+    const { x, y } = pixel(e, frame.value)
+    Object.assign(mouseStep.value, { x, y })
+    emit('notice', `已设置鼠标坐标 (${x}, ${y})`)
+    setMode('detect')
+    return
+  }
+  if (mode.value !== 'pick' || !canPick.value) {
     return
   }
   const { x, y } = pixel(e, frame.value)
@@ -493,6 +600,7 @@ async function saveCrop() {
   emit('busy', true)
   cropError.value = ''
   try {
+    await pauseLive()
     let savedPath = null
     try {
       savedPath = await invoke('crop_cached_frame', { region })
@@ -502,12 +610,17 @@ async function saveCrop() {
       canvas.width = width
       canvas.height = height
       const ctx = canvas.getContext('2d')
-      ctx.drawImage(photo.value, x, y, width, height, 0, 0, width, height)
+      const { sx, sy } = imageScale(photo.value)
+      ctx.drawImage(photo.value, x * sx, y * sy, width * sx, height * sy, 0, 0, width, height)
       const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'))
       if (!blob) throw new Error('图片编码失败，请缩小选区')
       savedPath = await invoke('save_template', new Uint8Array(await blob.arrayBuffer()))
     }
 
+    // A fresh crop already matches this display's native resolution.
+    if (!activeTrigger.value.path && !sourceImagePath.value && activeTrigger.value.mode === 'auto') {
+      activeTrigger.value.mode = 'fast'
+    }
     activeTrigger.value.path = savedPath
     draftBox.value = null
     mode.value = 'detect'
@@ -532,7 +645,7 @@ function cancelCropDraft() {
 function clearRegion() {
   if (!activeTrigger.value || !canRoi.value) return
   activeTrigger.value.region = null
-  if (frame.value && canDetectTrigger(activeTrigger.value)) {
+  if (!live.value && frame.value && canDetectTrigger(activeTrigger.value)) {
     runInspect({ reuseFrame: true, skipTrigger: false })
   }
 }
@@ -586,6 +699,9 @@ const sourceLabel = computed(() => {
 })
 
 const modeHint = computed(() => {
+  if (freezing.value) return '正在加载原始画面…'
+  if (mode.value === 'mouse') return '点击画面设置鼠标步骤的固定坐标，按 Esc 取消'
+  if (live.value) return '滚轮缩放画面。选点、取色或框选时自动定格为原图。'
   if (mode.value === 'roi') return '在画面上拖动框选检测区域，松手后立即生效并重新检测（Esc 取消）'
   if (mode.value === 'crop') return '在画面上拖动框选模板图片，松手后点击保存（Esc 取消）'
   if (mode.value === 'pick') {
@@ -603,13 +719,15 @@ function applyPalette(palette) {
 function onTriggerChange(event) {
   emit('update:selectedTriggerId', event.target.value)
   nextTick(() => {
-    if (frame.value && canDetectTrigger(activeTrigger.value)) {
+    if (!live.value && frame.value && canDetectTrigger(activeTrigger.value)) {
       runInspect({ reuseFrame: true, skipTrigger: false })
     }
   })
 }
 
 defineExpose({
+  pauseLive: () => stop(false),
+  escape,
   captureLive,
   captureForMode,
   detectCurrent,
@@ -619,7 +737,7 @@ defineExpose({
 </script>
 
 <template>
-  <div class="preview-workspace">
+  <div class="preview-workspace" :class="{ streaming: live }">
     <!-- Left / Main Interactive Canvas Stage -->
     <div class="preview-stage">
       <div class="preview-toolbar">
@@ -712,14 +830,24 @@ defineExpose({
           <ScanSearch />检测当前画面
         </button>
         <button
-          v-ripple
           type="button"
-          :class="autoRefresh ? 'tonal' : 'outline'"
-          :disabled="!display || running"
-          :title="autoRefresh ? '停止每 1.5 秒自动刷新' : '每 1.5 秒自动截取并检测'"
-          @click="autoRefresh = !autoRefresh"
+          :class="live ? 'tonal' : 'outline'"
+          :disabled="!canStream || detecting || freezing"
+          @click="live ? freeze() : startLive()"
         >
-          <RefreshCw :class="{ spin: autoRefresh }" />{{ autoRefresh ? '自动刷新中' : '自动刷新' }}
+          <Pause v-if="live" /><Play v-else />{{ live ? '定格' : '实时预览' }}
+        </button>
+        <button
+          type="button"
+          :class="overlay ? 'tonal-secondary' : 'outline'"
+          :aria-pressed="overlay"
+          :disabled="!activeTrigger"
+          @click="overlay = !overlay"
+        >
+          <Check v-if="overlay" /><ScanSearch v-else />实时叠加检测
+        </button>
+        <button v-if="mode === 'mouse'" type="button" class="tonal" @click="escape">
+          <X />取消鼠标选点
         </button>
         <button
           v-if="running"
@@ -740,131 +868,153 @@ defineExpose({
       </Transition>
 
       <div class="preview-canvas-wrap">
-        <Transition name="md-fade-only" mode="out-in">
-          <div v-if="!frame" key="empty" class="preview-empty">
-            <ScanSearch />
-            <strong>实时检测与画布标定</strong>
-            <small>截取当前 Wayland 会话画面，或打开本地原始图片测试模板与区域匹配。</small>
-            <div class="line wrap" style="justify-content: center; margin-top: 6px;">
-              <button
-                v-ripple
-                type="button"
-                class="primary"
-                :disabled="detecting || !display"
-                @click="captureLive"
-              >
-                <Camera />截取当前会话画面
-              </button>
-              <button
-                v-ripple
-                type="button"
-                class="tonal"
-                :disabled="detecting"
-                @click="openLocalImage"
-              >
-                <ImagePlus />打开本地图片测试
-              </button>
-            </div>
-          </div>
-
-          <div
-            v-else
-            key="stage"
-            class="shot-stage"
-            :class="{
-              dragging: mode === 'roi' || mode === 'crop',
-              pick: mode === 'pick',
-            }"
-          >
-            <img
-              ref="photo"
-              :src="frame.url"
-              alt="预览画面"
-              draggable="false"
-              :class="{ pick: mode === 'pick' || mode === 'roi' || mode === 'crop' }"
-              @click="onImageClick"
-              @pointerdown="onPointerDown"
-              @pointermove="onPointerMove"
-              @pointerup="onPointerUp"
-              @pointercancel="onPointerCancel"
-              @lostpointercapture="onPointerCancel"
-              @pointerleave="onPointerLeave"
-            />
-
-            <!-- Scanning Beam -->
-            <div v-if="detecting" class="scan-overlay"></div>
-
-            <!-- Active Search ROI Overlay -->
-            <div
-              v-if="activeRoiDisplay && mode !== 'crop'"
-              class="roi-box"
-              :style="boxStyle(activeRoiDisplay)"
-            >
-              <span class="roi-tag">
-                检测区域 {{ activeRoiDisplay.width }}×{{ activeRoiDisplay.height }}
-              </span>
-            </div>
-
-            <!-- Template Crop Box -->
-            <div
-              v-if="mode === 'crop' && draftBox"
-              class="crop-box"
-              :style="boxStyle(draftBox)"
-            ></div>
-
-            <!-- Secondary Multi-Hits (YOLO etc.) -->
-            <div
-              v-for="(h, idx) in secondaryHits"
-              :key="'sec-' + idx"
-              class="hit-bbox-secondary"
-              :style="boxStyle(h.bbox)"
-            ></div>
-
-            <!-- Winning Hit Bounding Box -->
-            <div
-              v-if="frame.hit?.bbox && mode !== 'crop'"
-              :key="`hit-bbox-${frame.hit.x}-${frame.hit.y}-${frame.hit.bbox.width}`"
-              class="hit-bbox"
-              :style="boxStyle(frame.hit.bbox)"
-            >
-              <span class="hit-bbox-label">
-                命中 · {{ Math.round((frame.hit.score ?? 1) * 100) }}%
-              </span>
-            </div>
-
-            <!-- Winning Hit Crosshair -->
-            <div
-              v-if="frame.hit && mode !== 'crop'"
-              :key="`hit-pt-${frame.hit.x}-${frame.hit.y}`"
-              class="hit-marker"
-              :style="markerStyle(frame.hit.x, frame.hit.y)"
-            ></div>
-
-            <!-- Best Candidate Diagnostic Box (when not matched) -->
-            <div
-              v-if="!frame.hit && frame.best?.bbox && mode !== 'crop'"
-              class="best-bbox"
-              :style="boxStyle(frame.best.bbox)"
-            >
-              <span class="best-bbox-label">
-                最佳候选 {{ Math.round((frame.best.score ?? 0) * 100) }}%
-              </span>
-            </div>
-
-            <!-- Offset Mouse Target Badges -->
-            <template v-if="mode !== 'crop'">
-              <template v-for="(target, targetIdx) in frame.targets" :key="target.step">
-                <div
-                  v-if="target.position"
-                  class="target-marker"
-                  :style="[markerStyle(target.position[0], target.position[1]), { '--marker-i': targetIdx }]"
+        <div ref="viewport" class="canvas-scroll" :class="{ loaded: frame }" @wheel.prevent="zoomBy($event.deltaY < 0 ? 1.25 : 0.8, $event)">
+          <Transition name="md-fade-only" mode="out-in">
+            <div v-if="!frame" key="empty" class="preview-empty">
+              <ScanSearch />
+              <strong>实时检测与画布标定</strong>
+              <small>截取当前 Wayland 会话画面，或打开本地原始图片测试模板与区域匹配。</small>
+              <div class="line wrap" style="justify-content: center; margin-top: 6px;">
+                <button
+                  v-ripple
+                  type="button"
+                  class="primary"
+                  :disabled="detecting || !display"
+                  @click="captureLive"
                 >
-                  {{ target.step }}
-                </div>
+                  <Camera />截取当前会话画面
+                </button>
+                <button
+                  v-ripple
+                  type="button"
+                  class="tonal"
+                  :disabled="detecting"
+                  @click="openLocalImage"
+                >
+                  <ImagePlus />打开本地图片测试
+                </button>
+              </div>
+            </div>
+
+            <div
+              v-else
+              key="stage"
+              class="shot-stage"
+              :style="stageStyle"
+              :class="{
+                dragging: mode === 'roi' || mode === 'crop',
+                pick: picking,
+              }"
+            >
+              <img
+                ref="photo"
+                :src="frame.url"
+                alt="预览画面"
+                draggable="false"
+                :class="{ pick: picking || mode === 'roi' || mode === 'crop' }"
+                @click="onImageClick"
+                @pointerdown="onPointerDown"
+                @pointermove="onPointerMove"
+                @pointerup="onPointerUp"
+                @pointercancel="onPointerCancel"
+                @lostpointercapture="onPointerCancel"
+                @pointerleave="onPointerLeave"
+              />
+
+              <!-- Scanning Beam -->
+              <div v-if="detecting" class="scan-overlay"></div>
+
+              <!-- Active Search ROI Overlay -->
+              <div
+                v-if="activeRoiDisplay && mode !== 'crop'"
+                class="roi-box"
+                :style="boxStyle(activeRoiDisplay)"
+              >
+                <span class="roi-tag">
+                  检测区域 {{ activeRoiDisplay.width }}×{{ activeRoiDisplay.height }}
+                </span>
+              </div>
+
+              <!-- Template Crop Box -->
+              <div
+                v-if="mode === 'crop' && draftBox"
+                class="crop-box"
+                :style="boxStyle(draftBox)"
+              ></div>
+
+              <!-- Secondary Multi-Hits (YOLO etc.) -->
+              <div
+                v-for="(h, idx) in secondaryHits"
+                :key="'sec-' + idx"
+                class="hit-bbox-secondary"
+                :style="boxStyle(h.bbox)"
+              ></div>
+
+              <!-- Winning Hit Bounding Box -->
+              <div
+                v-if="frame.hit?.bbox && mode !== 'crop'"
+                class="hit-bbox"
+                :style="boxStyle(frame.hit.bbox)"
+              >
+                <span class="hit-bbox-label">
+                  命中 · {{ Math.round((frame.hit.score ?? 1) * 100) }}%
+                </span>
+              </div>
+
+              <!-- Winning Hit Crosshair -->
+              <div
+                v-if="frame.hit && mode !== 'crop'"
+                class="hit-marker"
+                :style="markerStyle(frame.hit.x, frame.hit.y)"
+              ></div>
+
+              <!-- Best Candidate Diagnostic Box (when not matched) -->
+              <div
+                v-if="!frame.hit && frame.best?.bbox && mode !== 'crop'"
+                class="best-bbox"
+                :style="boxStyle(frame.best.bbox)"
+              >
+                <span class="best-bbox-label">
+                  最佳候选 {{ Math.round((frame.best.score ?? 0) * 100) }}%
+                </span>
+              </div>
+
+              <div
+                v-for="point in mousePoints"
+                :key="point.label"
+                class="target-marker fixed-point"
+                :style="markerStyle(point.x, point.y)"
+              >{{ point.label }}</div>
+
+              <!-- Offset Mouse Target Badges -->
+              <template v-if="mode !== 'crop'">
+                <template v-for="(target, targetIdx) in frame.targets" :key="target.step">
+                  <div
+                    v-if="target.position"
+                    class="target-marker"
+                    :style="[markerStyle(target.position[0], target.position[1]), { '--marker-i': targetIdx }]"
+                  >
+                    {{ target.step }}
+                  </div>
+                </template>
               </template>
-            </template>
+            </div>
+          </Transition>
+        </div>
+        <div v-if="frame" class="zoom-tools">
+          <span v-if="live" class="fps">{{ fps }} FPS</span>
+          <button type="button" aria-label="缩小" :disabled="zoom <= 1" @click="zoomBy(0.8)"><ZoomOut /></button>
+          <button type="button" title="按原图尺寸显示" @click="zoomBy(frame.width / photo.clientWidth)">100%</button>
+          <button type="button" aria-label="放大" :disabled="zoom >= 16" @click="zoomBy(1.25)"><ZoomIn /></button>
+          <button type="button" aria-label="适应窗口" title="适应窗口" @click="zoom = 1"><Maximize /></button>
+        </div>
+        <div v-if="frame && picking && hover && !freezing" class="loupe" :class="{ left: hover.left }">
+          <div class="loupe-image">
+            <canvas ref="loupeCanvas" width="15" height="15"></canvas>
           </div>
-        </Transition>
+          <span>({{ hover.x }}, {{ hover.y }})</span>
+          <span>{{ hover.hex }}</span>
+        </div>
 
         <!-- Floating Crop Save Bar -->
         <Transition name="pop">
@@ -892,7 +1042,7 @@ defineExpose({
         </Transition>
 
         <!-- Floating Coordinate & Color Loupe HUD -->
-        <div v-if="frame && hover" class="coord-hud">
+        <div v-if="frame && hover && !picking" class="coord-hud">
           <span>({{ hover.x }}, {{ hover.y }})</span>
           <template v-if="hover.hex">
             <span class="coord-swatch" :style="{ backgroundColor: hover.hex }"></span>
@@ -900,7 +1050,7 @@ defineExpose({
           </template>
           <span class="hud-dim">{{ frame.width }}×{{ frame.height }}</span>
         </div>
-        <div v-else-if="frame" class="coord-hud">
+        <div v-else-if="frame && !picking" class="coord-hud">
           <span>{{ sourceLabel }}</span>
           <span class="hud-dim">{{ frame.width }}×{{ frame.height }}</span>
         </div>
@@ -919,6 +1069,13 @@ defineExpose({
       <small class="inspector-hint">{{ modeHint }}</small>
 
       <div v-if="cropError" class="warning" role="alert">{{ cropError }}</div>
+
+      <div v-if="mousePoints.length" class="inspector-metric">
+        <b>鼠标固定坐标</b>
+        <small v-for="point in mousePoints" :key="point.label" class="mono">
+          第 {{ point.label }} 步 · ({{ point.x }}, {{ point.y }})
+        </small>
+      </div>
 
       <!-- Trigger Block Switcher -->
       <label v-if="triggerEntries.length">
@@ -939,14 +1096,14 @@ defineExpose({
         <div class="line">
           <span
             class="branch-pill"
-            :class="frame?.hit ? 'is-then' : frame && activeTrigger && canDetectTrigger(activeTrigger) ? 'is-timeout' : ''"
+            :class="frame?.hit ? 'is-then' : frame && (!live || overlay) && activeTrigger && canDetectTrigger(activeTrigger) ? 'is-timeout' : ''"
           >
             {{
               !frame
                 ? '等待截图'
                 : frame.hit
                   ? '已命中'
-                  : activeTrigger && canDetectTrigger(activeTrigger)
+                  : (!live || overlay) && activeTrigger && canDetectTrigger(activeTrigger)
                     ? '未命中'
                     : '仅画面'
             }}
@@ -1001,7 +1158,7 @@ defineExpose({
         <div class="line">
           <b style="font-size: 13px;">快速调参 · {{ triggers[activeTrigger.kind] || activeTrigger.kind }}</b>
           <div class="spacer"></div>
-          <small v-if="frame" class="live-tune-tag">实时复检</small>
+          <small v-if="frame && (!live || overlay)" class="live-tune-tag">实时复检</small>
         </div>
 
         <template v-if="activeTrigger.kind === 'template'">
@@ -1163,3 +1320,77 @@ defineExpose({
     </div>
   </div>
 </template>
+
+<style scoped>
+.preview-stage { min-width: 0; }
+.preview-canvas-wrap { min-height: 360px; }
+.canvas-scroll {
+  position: absolute;
+  inset: 12px;
+  display: flex;
+  overflow: auto;
+}
+.preview-empty { margin: auto; }
+.shot-stage { flex: none; margin: auto; }
+.shot-stage.pick, .shot-stage.dragging { border-radius: 0; }
+.shot-stage img { width: 100%; height: 100%; max-height: none; }
+.streaming .shot-stage > div,
+.streaming .hit-marker::before,
+.streaming .hit-marker::after { animation: none; }
+.fixed-point {
+  background: var(--md-tertiary);
+  color: var(--md-on-tertiary);
+}
+.zoom-tools, .loupe {
+  position: absolute;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: #f0f6f3;
+  background: rgba(18, 24, 21, .92);
+  font: 500 12px/1.35 var(--md-font-mono);
+  border-radius: 18px;
+  padding: 4px;
+}
+.canvas-scroll.loaded { top: 46px; }
+.zoom-tools { right: 12px; top: 6px; }
+.zoom-tools button {
+  color: inherit;
+  min-height: 28px;
+  width: 28px;
+  padding: 0;
+  background: transparent;
+}
+.zoom-tools button[title="按原图尺寸显示"] { width: auto; font-size: 12px; padding: 0 5px; }
+.zoom-tools button:hover { background: #ffffff24; }
+.zoom-tools svg { width: 16px; }
+.fps { color: #86efac; padding-left: 8px; }
+.loupe {
+  flex-direction: column;
+  pointer-events: none;
+  bottom: 18px;
+  right: 18px;
+  padding-bottom: 8px;
+}
+.loupe.left { right: auto; left: 18px; }
+.loupe-image {
+  width: 120px;
+  height: 120px;
+  image-rendering: pixelated;
+  border-radius: 14px;
+  overflow: hidden;
+  position: relative;
+}
+.loupe-image canvas { width: 100%; height: 100%; }
+.loupe-image::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(white, white) center / 1px 100% no-repeat,
+    linear-gradient(white, white) center / 100% 1px no-repeat;
+  mask: radial-gradient(circle, transparent 5px, black 5px);
+  filter: drop-shadow(1px 1px 1px black);
+}
+</style>

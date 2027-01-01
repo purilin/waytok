@@ -16,7 +16,7 @@ use std::{
     io::{ErrorKind, Read, Write},
     os::fd::{AsRawFd, RawFd},
     os::unix::net::UnixStream,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -320,91 +320,214 @@ fn wl_read_globals(stream: &mut UnixStream, io: IoCtx<'_>) -> Result<HashMap<Str
 
 struct TempFile(PathBuf);
 
+impl TempFile {
+    fn create(runtime: &std::path::Path, extension: &str) -> Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        // Removing the directory on cancellation prevents a delayed writer
+        // from recreating a screenshot after the request was dropped.
+        loop {
+            let seq = SHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = runtime.join(format!("waytok-gs-{}-{seq}", std::process::id()));
+            match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return Ok(Self(dir.join(format!("frame.{extension}")))),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+}
+
 impl Drop for TempFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let dir = self.0.parent().unwrap();
+        if fs::remove_dir(dir).is_err() {
+            let _ = fs::remove_file(&self.0);
+            let _ = fs::remove_dir(dir);
+        }
     }
 }
 
 static SHOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Capture a frame via `gamescope_control::take_screenshot` (`full_composition`).
-pub(crate) fn capture(
-    socket: &fs::File,
-    runtime_dir: &Path,
-    stop: &AtomicBool,
-) -> Result<RgbImage> {
-    let mut stream = connect_stream(socket)?;
-    capture_with_stream(&mut stream, runtime_dir, stop)
+const CONTROL_ID: u32 = 4;
+const OUTPUT_ID: u32 = 5;
+
+pub(crate) struct Capturer {
+    stream: UnixStream,
+    runtime_dir: PathBuf,
+    mode: Option<(u32, u32)>,
+    use_nv12: bool,
 }
 
-fn capture_with_stream(
-    stream: &mut UnixStream,
-    runtime_dir: &Path,
-    stop: &AtomicBool,
-) -> Result<RgbImage> {
-    stream.set_nonblocking(true)?;
-    let io = IoCtx::new(Duration::from_secs(5), stop, "Gamescope 截图超时");
+impl Capturer {
+    pub fn open(mut stream: UnixStream, runtime_dir: PathBuf, stop: &AtomicBool) -> Result<Self> {
+        stream.set_nonblocking(true)?;
+        let io = IoCtx::new(Duration::from_secs(5), stop, "Gamescope 截图超时");
 
-    let globals = wl_read_globals(stream, io)?;
-    let (name, version) = globals
-        .get("gamescope_control")
-        .copied()
-        .context("此会话不支持 gamescope_control 截图协议")?;
-    ensure!(
-        version >= 3,
-        "gamescope_control 版本过低 (v{version}，需要 >= 3)"
-    );
+        let globals = wl_read_globals(&mut stream, io)?;
+        let (name, version) = globals
+            .get("gamescope_control")
+            .copied()
+            .context("此会话不支持 gamescope_control 截图协议")?;
+        ensure!(
+            version >= 3,
+            "gamescope_control 版本过低 (v{version}，需要 >= 3)"
+        );
 
-    let seq = SHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-    // Gamescope only accepts .png/.avif/.nv12.bin; writing into XDG_RUNTIME_DIR
-    // (0700 tmpfs) avoids /tmp symlink races and disk wear.
-    let temp = TempFile(runtime_dir.join(format!("waytok-gs-{}-{seq}.png", std::process::id())));
-    let path_str = temp
-        .0
-        .to_str()
-        .context("截图临时路径需要使用 UTF-8")?
-        .to_owned();
+        wl_bind(&mut stream, name, "gamescope_control", 3, CONTROL_ID, io)?;
+        let mut session = Self {
+            stream,
+            runtime_dir,
+            mode: None,
+            use_nv12: true,
+        };
+        if let Some(&(name, _)) = globals.get("wl_output") {
+            wl_bind(&mut session.stream, name, "wl_output", 1, OUTPUT_ID, io)?;
+            let done = 6;
+            wl_sync(&mut session.stream, done, io)?;
+            while session.read_event(io)?.0 != done {}
+        }
+        Ok(session)
+    }
 
-    let control_id = 4u32;
-    wl_bind(
-        stream,
-        name,
-        "gamescope_control",
-        version.min(3),
-        control_id,
-        io,
-    )?;
-
-    let mut req = Vec::new();
-    wl_push_str(&mut req, &path_str);
-    wl_push_u32(&mut req, GS_SCREENSHOT_TYPE_FULL_COMPOSITION);
-    wl_push_u32(&mut req, 0); // flags
-    wl_send_msg(stream, control_id, GS_CONTROL_TAKE_SCREENSHOT, &req, io)?;
-
-    loop {
-        let (obj_id, opcode, payload) = wl_read_msg(stream, io)?;
-        wl_check_display_error(obj_id, opcode, &payload)?;
-        if obj_id == control_id && opcode == GS_CONTROL_EVENT_SCREENSHOT_TAKEN {
+    fn read_event(&mut self, io: IoCtx<'_>) -> Result<(u32, u16, Vec<u8>)> {
+        let (id, op, payload) = wl_read_msg(&mut self.stream, io)?;
+        wl_check_display_error(id, op, &payload)?;
+        if id == OUTPUT_ID && op == WL_OUTPUT_EVENT_MODE {
             let mut cur = WireCursor::new(&payload);
-            let taken = cur.read_str()?;
-            // screenshot_taken is broadcast to all gamescope_control clients.
-            if taken == path_str {
-                break;
+            if cur.read_u32()? & WL_OUTPUT_MODE_CURRENT != 0 {
+                self.mode = Some((cur.read_u32()?, cur.read_u32()?));
+            }
+        }
+        Ok((id, op, payload))
+    }
+
+    pub fn capture(&mut self, stop: &AtomicBool) -> Result<RgbImage> {
+        if self.use_nv12
+            && let Some(mode) = self.mode
+        {
+            let result = self.request("nv12.bin", stop).and_then(|bytes| {
+                ensure!(self.mode == Some(mode), "截图时分辨率变化");
+                decode_nv12(&bytes, mode, stop)
+            });
+            if let Ok(image) = result {
+                return Ok(image);
+            }
+            check(stop)?;
+            self.use_nv12 = false;
+        }
+        let bytes = self.request("png", stop)?;
+        Ok(
+            image::load_from_memory_with_format(&bytes, ImageFormat::Png)
+                .context("解码 Gamescope 截图失败")?
+                .into_rgb8(),
+        )
+    }
+
+    fn request(&mut self, extension: &str, stop: &AtomicBool) -> Result<Vec<u8>> {
+        let io = IoCtx::new(Duration::from_secs(5), stop, "Gamescope 截图超时");
+        let temp = TempFile::create(&self.runtime_dir, extension)?;
+        let path_str = temp
+            .0
+            .to_str()
+            .context("截图临时路径需要使用 UTF-8")?
+            .to_owned();
+
+        let mut req = Vec::new();
+        wl_push_str(&mut req, &path_str);
+        wl_push_u32(&mut req, GS_SCREENSHOT_TYPE_FULL_COMPOSITION);
+        wl_push_u32(&mut req, 0); // flags
+        wl_send_msg(
+            &mut self.stream,
+            CONTROL_ID,
+            GS_CONTROL_TAKE_SCREENSHOT,
+            &req,
+            io,
+        )?;
+
+        loop {
+            let (obj_id, opcode, payload) = self.read_event(io)?;
+            if obj_id == CONTROL_ID && opcode == GS_CONTROL_EVENT_SCREENSHOT_TAKEN {
+                let mut cur = WireCursor::new(&payload);
+                let taken = cur.read_str()?;
+                // screenshot_taken is broadcast to all gamescope_control clients.
+                if taken == path_str {
+                    break;
+                }
+            }
+        }
+
+        check(stop)?;
+        fs::read(&temp.0).context("读取 Gamescope 截图文件失败")
+    }
+}
+
+impl Drop for Capturer {
+    fn drop(&mut self) {
+        let stop = AtomicBool::new(false);
+        let io = IoCtx::new(Duration::from_millis(30), &stop, "Gamescope 释放超时");
+        let _ = wl_send_msg(&mut self.stream, CONTROL_ID, GS_CONTROL_DESTROY, &[], io);
+    }
+}
+
+// Gamescope dumps a padded GPU allocation without plane metadata. Validate
+// the limited-range luma and zero padding before trusting the inferred layout.
+fn decode_nv12(data: &[u8], (width, height): (u32, u32), stop: &AtomicBool) -> Result<RgbImage> {
+    let (w, h) = (width as usize, height as usize);
+    ensure!(
+        w > 0 && h > 0 && w.is_multiple_of(2) && h.is_multiple_of(2) && w <= data.len() / h,
+        "无效的 NV12 尺寸"
+    );
+    let stride = [1, 64, 128, 256, 512]
+        .into_iter()
+        .map(|n| w.next_multiple_of(n))
+        .find(|&stride| {
+            stride <= data.len() / h
+                && data[..stride * h]
+                    .chunks_exact(stride)
+                    .all(|row| row[0] >= 16 && row[w - 1] >= 16 && row[w..].iter().all(|&x| x == 0))
+        })
+        .context("无法确定 NV12 行宽")?;
+    let end = stride * h;
+    let first = data[end..]
+        .iter()
+        .position(|&x| x != 0)
+        .context("缺少 NV12 色度平面")?
+        + end;
+    let offset = first & !4095;
+    ensure!(
+        offset >= end && data.len() - offset >= end / 2,
+        "无效的 NV12 色度偏移"
+    );
+    let uv = &data[offset..];
+    let mut img = RgbImage::new(width, height);
+    for (y, out) in img.as_mut().chunks_exact_mut(w * 3).enumerate() {
+        if y % 64 == 0 {
+            check(stop)?;
+        }
+        let luma = &data[y * stride..][..w];
+        let chroma = &uv[(y / 2) * stride..][..w];
+        for ((pair, ys), c) in out
+            .as_chunks_mut::<6>()
+            .0
+            .iter_mut()
+            .zip(luma.as_chunks::<2>().0)
+            .zip(chroma.as_chunks::<2>().0)
+        {
+            let u = i32::from(c[0]) - 128;
+            let v = i32::from(c[1]) - 128;
+            for (rgb, &sample) in pair.as_chunks_mut::<3>().0.iter_mut().zip(ys) {
+                let base = 298 * (i32::from(sample) - 16) + 128;
+                let channel = |d: i32| ((base + d) >> 8).clamp(0i32, 255) as u8;
+                rgb.copy_from_slice(&[
+                    channel(409 * v),
+                    channel(-100 * u - 208 * v),
+                    channel(516 * u),
+                ]);
             }
         }
     }
-
-    let cleanup = IoCtx::new(Duration::from_millis(200), stop, io.timeout_msg);
-    let _ = wl_send_msg(stream, control_id, GS_CONTROL_DESTROY, &[], cleanup);
-    check(stop)?;
-    let bytes = fs::read(&temp.0).context("读取 Gamescope 截图文件失败")?;
-    drop(temp);
-    Ok(
-        image::load_from_memory_with_format(&bytes, ImageFormat::Png)
-            .context("解码 Gamescope 截图失败")?
-            .into_rgb8(),
-    )
+    Ok(img)
 }
 
 /// Query `wl_output::mode` (current mode) for pointer coordinate scaling when
@@ -1787,9 +1910,49 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a running Gamescope session"]
+    fn live_nv12() {
+        let stop = AtomicBool::new(false);
+        let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+        let stream = UnixStream::connect(dir.join("gamescope-0")).unwrap();
+        let mut live = Capturer::open(stream, dir, &stop).unwrap();
+        let start = Instant::now();
+        for _ in 0..30 {
+            let frame = live.capture(&stop).unwrap();
+            assert!(live.use_nv12 && live.mode == Some(frame.dimensions()));
+            assert!(frame.width() > 0 && frame.height() > 0);
+        }
+        eprintln!("30 frames, mean {:?}", start.elapsed() / 30);
+    }
+
+    #[test]
+    fn nv12_stride_alignment_color_and_truncation() {
+        let stop = AtomicBool::new(false);
+        for stride in [2, 64, 128, 256, 512] {
+            let mut bytes = vec![0; 4096 + stride];
+            bytes[..2].copy_from_slice(&[16, 235]);
+            bytes[stride..stride + 2].copy_from_slice(&[81, 81]);
+            bytes[4096..4098].fill(128);
+            let image = decode_nv12(&bytes, (2, 2), &stop).unwrap();
+            assert_eq!(image.get_pixel(0, 0).0, [0; 3]);
+            assert_eq!(image.get_pixel(1, 0).0, [255; 3]);
+            bytes[4096..4098].copy_from_slice(&[90, 240]);
+            assert_eq!(
+                decode_nv12(&bytes, (2, 2), &stop)
+                    .unwrap()
+                    .get_pixel(0, 1)
+                    .0,
+                [255, 0, 0]
+            );
+            bytes.pop();
+            assert!(decode_nv12(&bytes, (2, 2), &stop).is_err());
+        }
+    }
+
+    #[test]
     fn gamescope_control_capture_filters_broadcast_and_cleans_up() {
         let dir = test_temp_dir("capture");
-        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let (client, mut server) = UnixStream::pair().unwrap();
         let stop = AtomicBool::new(false);
 
         let srv = thread::spawn(move || {
@@ -1865,12 +2028,14 @@ mod tests {
             req_path
         });
 
-        let img = capture_with_stream(&mut client, &dir, &stop).unwrap();
+        let img = Capturer::open(client, dir.clone(), &stop)
+            .and_then(|mut session| session.capture(&stop))
+            .unwrap();
         let req_path = srv.join().unwrap();
         assert_eq!(img.dimensions(), (4, 3));
         assert_eq!(img.get_pixel(0, 0).0, [12, 34, 56]);
         assert!(
-            !Path::new(&req_path).exists(),
+            !std::path::Path::new(&req_path).exists(),
             "temp PNG must be deleted after capture"
         );
         fs::remove_dir_all(dir).unwrap();
@@ -1880,7 +2045,7 @@ mod tests {
     fn gamescope_control_capture_handles_display_error_and_cancellation() {
         // Case 1: wl_display::error aborts immediately.
         let dir = test_temp_dir("err");
-        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let (client, mut server) = UnixStream::pair().unwrap();
         let stop = AtomicBool::new(false);
         let srv = thread::spawn(move || {
             let s_stop = AtomicBool::new(false);
@@ -1900,7 +2065,8 @@ mod tests {
             )
             .unwrap();
         });
-        let err = capture_with_stream(&mut client, &dir, &stop)
+        let err = Capturer::open(client, dir.clone(), &stop)
+            .and_then(|mut session| session.capture(&stop))
             .unwrap_err()
             .to_string();
         assert!(err.contains("boom"), "{err}");
@@ -1910,14 +2076,15 @@ mod tests {
 
         // Case 2: silent compositor is cancellable via stop flag.
         let dir = test_temp_dir("cancel");
-        let (mut client, _silent_server) = UnixStream::pair().unwrap();
+        let (client, _silent_server) = UnixStream::pair().unwrap();
         let stop = AtomicBool::new(false);
         thread::scope(|scope| {
             scope.spawn(|| {
                 thread::sleep(Duration::from_millis(45));
                 stop.store(true, Ordering::Release);
             });
-            let err = capture_with_stream(&mut client, &dir, &stop)
+            let err = Capturer::open(client, dir.clone(), &stop)
+                .and_then(|mut session| session.capture(&stop))
                 .unwrap_err()
                 .to_string();
             assert_eq!(err, "已停止");

@@ -6,6 +6,7 @@
   gtk3,
   webkitgtk_4_1,
   librsvg,
+  libjpeg_turbo,
   nodejs,
   importNpmLock,
   grim,
@@ -49,6 +50,7 @@ rustPlatform.buildRustPackage {
     gtk3
     webkitgtk_4_1
     librsvg
+    libjpeg_turbo
   ];
   preBuild = "npm run build";
   preFixup = ''

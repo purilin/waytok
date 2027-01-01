@@ -59,6 +59,7 @@ mod tests {
         let before = fs::read(&file).unwrap();
         let old = tasks.clone();
         tasks[0].actions[0] = crate::model::Action::Key {
+            name: None,
             chord: "ctrl+".into(),
         };
         assert!(save(&file, &old, &tasks).is_err());

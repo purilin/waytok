@@ -23,6 +23,9 @@ fn isolated_sessions() {
             trigger: Trigger::Point { x: 80, y: 100 },
             actions: vec![
                 Action::Mouse {
+                    x: 0,
+                    y: 0,
+                    name: None,
                     button: Button::Left,
                     target: MouseTarget::Hit,
                     dx: 0,
@@ -30,12 +33,15 @@ fn isolated_sessions() {
                     hold: 0,
                 },
                 Action::Key {
+                    name: None,
                     chord: "Return".into(),
                 },
                 Action::Text {
+                    name: None,
                     text: "hello".into(),
                 },
                 Action::Command {
+                    name: None,
                     script: format!(
                         "test \"$WAYLAND_DISPLAY:$WAYTOK_X:$WAYTOK_Y\" = {name}:80:100"
                     ),

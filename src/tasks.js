@@ -1,8 +1,11 @@
 export const triggers = {
-  point: '固定位置',
   color: '颜色',
   template: '图片模板',
   yolo: 'YOLO',
+}
+
+export function triggerLabel(kind) {
+  return kind === 'point' ? '固定位置（旧版）' : triggers[kind] || kind
 }
 
 export const templateModes = {
@@ -15,6 +18,7 @@ export const actions = {
   ifDetected: '条件触发块',
   waitUntil: '等待触发块',
   repeat: '循环步骤块',
+  restart: '从头开始',
   mouse: '鼠标',
   key: '组合键',
   text: '输入文字',
@@ -42,7 +46,7 @@ export function trigger(kind) {
 export function action(kind, opts = {}) {
   switch (kind) {
     case 'mouse': {
-      const target = opts?.target === 'current' ? 'current' : 'hit'
+      const target = ['current', 'point'].includes(opts?.target) ? opts.target : 'hit'
       const rawButton = opts?.button || 'left'
       const button = target === 'current' && rawButton === 'move' ? 'left' : rawButton
       const dx = Number.isFinite(opts?.dx) ? opts.dx : 0
@@ -51,7 +55,12 @@ export function action(kind, opts = {}) {
         Number.isFinite(opts?.hold) && opts.hold > 0
           ? Math.min(10000, Math.round(opts.hold))
           : 0
-      return { kind: 'mouse', button, target, dx, dy, hold }
+      const mouse = { kind: 'mouse', button, target, dx, dy, hold }
+      if (target === 'point') {
+        mouse.x = opts.x ?? 400
+        mouse.y = opts.y ?? 300
+      }
+      return mouse
     }
     case 'key':
       return { kind: 'key', chord: 'Return' }
@@ -74,7 +83,7 @@ export function action(kind, opts = {}) {
         kind: 'waitUntil',
         trigger: trigger('template'),
         timeout: 10000,
-        interval: 250,
+        interval: 33,
         then: [action('mouse')],
         onTimeout: [],
       }
@@ -118,16 +127,8 @@ export function newTask(display, name = '新建任务') {
     name,
     display,
     trigger: trigger('always'),
-    actions: [
-      {
-        kind: 'ifDetected',
-        trigger: trigger('point'),
-        edge: false,
-        then: [action('mouse')],
-        otherwise: [],
-      },
-    ],
-    interval: 1000,
+    actions: [action('mouse', { target: 'point' })],
+    interval: 33,
     delay: 3000,
     count: 1,
     edge: false,
@@ -148,13 +149,13 @@ export function createTaskFromPreset(presetId, display, name) {
             kind: 'waitUntil',
             trigger: trigger('template'),
             timeout: 10000,
-            interval: 250,
+            interval: 33,
             then: [action('mouse', { button: 'left', target: 'current', hold: 30 })],
             onTimeout: [],
           },
           action('wait'),
         ],
-        interval: 1000,
+        interval: 33,
         delay: 3000,
         count: 0,
         edge: false,
@@ -174,7 +175,7 @@ export function createTaskFromPreset(presetId, display, name) {
             otherwise: [],
           },
         ],
-        interval: 500,
+        interval: 33,
         delay: 3000,
         count: 0,
         edge: false,
@@ -260,7 +261,7 @@ export function normalizeStep(raw) {
       kind: 'waitUntil',
       trigger: normalizeTrigger(cloned.trigger || trigger('template')),
       timeout: cloned.timeout ?? 10000,
-      interval: cloned.interval ?? 250,
+      interval: cloned.interval ?? 33,
       then: Array.isArray(cloned.then) ? cloned.then.map(normalizeStep) : [],
       onTimeout: rawTimeoutSteps.map(normalizeStep),
     }
@@ -274,24 +275,7 @@ export function normalizeStep(raw) {
     }
   }
   if (cloned.kind === 'mouse') {
-    const target = cloned.target === 'current' ? 'current' : 'hit'
-    const rawButton = cloned.button || 'left'
-    const button = target === 'current' && rawButton === 'move' ? 'left' : rawButton
-    const dx = Number.isFinite(cloned.dx) ? cloned.dx : 0
-    const dy = Number.isFinite(cloned.dy) ? cloned.dy : 0
-    const hold =
-      Number.isFinite(cloned.hold) && cloned.hold > 0
-        ? Math.min(10000, Math.round(cloned.hold))
-        : 0
-    return {
-      ...cloned,
-      kind: 'mouse',
-      button,
-      target,
-      dx,
-      dy,
-      hold,
-    }
+    return { ...cloned, ...action('mouse', cloned) }
   }
   const defaults = action(cloned.kind)
   const merged = { ...defaults, ...cloned }
@@ -305,7 +289,7 @@ export function normalizeTask(raw) {
     ...cloned,
     trigger: normalizeTrigger(cloned.trigger),
     actions: Array.isArray(cloned.actions) ? cloned.actions.map(normalizeStep) : [],
-    interval: cloned.interval ?? 1000,
+    interval: cloned.interval ?? 33,
     delay: cloned.delay ?? 3000,
     count: cloned.count ?? 1,
     edge: Boolean(cloned.edge),
@@ -348,7 +332,7 @@ export function collectMouseOffsets(steps = []) {
   const offsets = []
   if (!Array.isArray(steps)) return offsets
   for (const [i, item] of steps.entries()) {
-    if (item?.kind === 'mouse' && item.target !== 'current') {
+    if (item?.kind === 'mouse' && (item.target ?? 'hit') === 'hit') {
       offsets.push({
         step: i + 1,
         dx: item.dx ?? 0,
@@ -364,7 +348,7 @@ export function collectTriggers(task) {
   if (!task) return list
 
   if (task.trigger && task.trigger.kind !== 'always') {
-    const trigLabel = triggers[task.trigger.kind] || task.trigger.kind
+    const trigLabel = triggerLabel(task.trigger.kind)
     list.push({
       id: 'root',
       label: `任务触发 · ${trigLabel}`,
@@ -382,8 +366,8 @@ export function collectTriggers(task) {
       const indexLabel = prefixLabel ? `${prefixLabel}.${i + 1}` : `${i + 1}`
 
       if (step.kind === 'ifDetected' || step.kind === 'waitUntil') {
-        const blockLabel = actions[step.kind] || step.kind
-        const trigLabel = triggers[step.trigger?.kind] || step.trigger?.kind || ''
+        const blockLabel = step.name || actions[step.kind] || step.kind
+        const trigLabel = triggerLabel(step.trigger?.kind) || ''
         list.push({
           id: path.join('.'),
           label: `步骤 ${indexLabel} · ${blockLabel}${trigLabel ? ` (${trigLabel})` : ''}`,
@@ -411,14 +395,14 @@ export function summarizeTaskTrigger(task) {
   if (!task) return ''
   const entries = collectTriggers(task)
   if (task.trigger && task.trigger.kind !== 'always') {
-    const rootName = triggers[task.trigger.kind] || task.trigger.kind
+    const rootName = triggerLabel(task.trigger.kind)
     const blockCount = entries.length - 1
     return blockCount > 0 ? `${rootName} + ${blockCount} 个条件块` : rootName
   }
   if (entries.length === 0) return '顺序执行'
   if (entries.length === 1) {
     const kind = entries[0].trigger?.kind
-    return triggers[kind] || '条件触发'
+    return triggerLabel(kind) || '条件触发'
   }
   return `${entries.length} 个条件块`
 }
@@ -464,4 +448,28 @@ export function clampRegion(box, frame) {
   const height = y2 - y1
   if (width <= 0 || height <= 0) return null
   return { x: x1, y: y1, width, height }
+}
+
+// Keep in sync with MAX_ACTION_DEPTH in core/src/model.rs.
+export const MAX_ACTION_DEPTH = 8
+
+export function fitsStepDepth(steps, depth) {
+  return steps.every(step => depth < MAX_ACTION_DEPTH &&
+    ['then', 'otherwise', 'steps', 'onTimeout'].every(key =>
+      !Array.isArray(step[key]) || fitsStepDepth(step[key], depth + 1)))
+}
+
+const BLOCK_KEY = 'waytok.blocks.v1'
+
+export function loadBlocks(storage = localStorage) {
+  const blocks = JSON.parse(storage.getItem(BLOCK_KEY) ?? '[]')
+  if (!Array.isArray(blocks) || !blocks.every(block =>
+    typeof block?.name === 'string' && Array.isArray(block.steps) && block.steps.length)) {
+    throw new Error('本地预制块格式错误')
+  }
+  return blocks
+}
+
+export function saveBlocks(blocks, storage = localStorage) {
+  storage.setItem(BLOCK_KEY, JSON.stringify(blocks))
 }

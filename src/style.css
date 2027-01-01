@@ -889,7 +889,7 @@ main {
 }
 
 main.mode-preview {
-  overflow: hidden;
+  overflow-y: auto;
   padding-bottom: 16px;
 }
 
@@ -1618,19 +1618,6 @@ input[type="range"].md-slider:disabled {
 
 .session-select-group {
   gap: 8px;
-}
-
-.session-icon {
-  color: var(--md-primary);
-}
-
-.session select {
-  width: auto;
-  max-width: 248px;
-  margin: 0;
-  min-height: 40px;
-  padding: 6px 34px 6px 12px;
-  font-size: 13px;
 }
 
 /* M3 Assist Chips for Wayland / Gamescope Protocol & Current Badge */
@@ -3214,10 +3201,6 @@ article,
   -webkit-user-drag: none;
 }
 
-.split-preview-pane .shot-stage img {
-  max-height: 46vh;
-}
-
 .pick { cursor: crosshair; }
 
 .shot-stage.dragging {
@@ -3664,7 +3647,7 @@ dialog[open]::backdrop {
 
 .step-list-leave-to {
   opacity: 0;
-  transform: translateX(14px) scale(0.96);
+  transform: translate3d(14px, 0, 0) scale(0.96);
 }
 
 /* Origin-Anchored Spring Popovers & Menus */
@@ -3728,6 +3711,7 @@ dialog[open]::backdrop {
 /* Shared-Axis Workspace View Transitions (fast <= 220ms for crisp tab switching) */
 .md-axis-next-enter-active,
 .md-axis-prev-enter-active {
+  will-change: transform, opacity;
   transition:
     opacity 200ms var(--md-ease-emphasized-decelerate),
     transform 220ms var(--md-ease-emphasized-decelerate);
@@ -3735,6 +3719,7 @@ dialog[open]::backdrop {
 
 .md-axis-next-leave-active,
 .md-axis-prev-leave-active {
+  will-change: transform, opacity;
   transition:
     opacity 130ms var(--md-ease-emphasized-accelerate),
     transform 140ms var(--md-ease-emphasized-accelerate);
@@ -3742,22 +3727,22 @@ dialog[open]::backdrop {
 
 .md-axis-next-enter-from {
   opacity: 0;
-  transform: translateX(18px);
+  transform: translate3d(18px, 0, 0);
 }
 
 .md-axis-next-leave-to {
   opacity: 0;
-  transform: translateX(-14px);
+  transform: translate3d(-14px, 0, 0);
 }
 
 .md-axis-prev-enter-from {
   opacity: 0;
-  transform: translateX(-18px);
+  transform: translate3d(-18px, 0, 0);
 }
 
 .md-axis-prev-leave-to {
   opacity: 0;
-  transform: translateX(14px);
+  transform: translate3d(14px, 0, 0);
 }
 
 /* Subtle Panel Crossfade (TriggerFields panels, status banners, starter strip) */
@@ -3905,11 +3890,14 @@ dialog[open]::backdrop {
   #app { grid-template-columns: 232px minmax(0, 1fr); }
   main { padding: 0 16px 28px; }
   header.command-deck { margin: 0 -16px 14px; padding: 12px 16px; }
-  .editor-layout,
-  .workspace-body.is-split { grid-template-columns: 1fr; gap: 14px; }
-  .split-preview-pane { position: static; }
-  .preview-workspace { grid-template-columns: 1fr; }
+  .editor-layout { grid-template-columns: 1fr; gap: 14px; }
   section { padding: 16px; }
+}
+
+@media (max-width: 1100px) {
+  .workspace-body.is-split, .preview-workspace { grid-template-columns: 1fr; gap: 14px; }
+  .split-preview-pane { position: static; }
+  .preview-inspector { min-height: 280px; }
 }
 
 @media (max-width: 860px) {
@@ -3981,4 +3969,11 @@ dialog[open]::backdrop {
   .palette-dot:enabled:hover {
     transform: none !important;
   }
+}
+
+
+.rename-task { width: 100%; min-width: 0; height: 30px; padding: 0 8px; }
+#editor :is(input, textarea, select):invalid:focus {
+  outline: 2px solid var(--md-error);
+  outline-offset: 2px;
 }

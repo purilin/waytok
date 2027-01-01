@@ -1,6 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  fitsStepDepth,
+  saveBlocks,
+  loadBlocks,
   triggers,
   templateModes,
   actions,
@@ -42,13 +45,11 @@ test('task drafts use independent steps, unified trigger model, and unique IDs',
   assert.notEqual(a.id, b.id)
   assert.deepEqual(a.trigger, { kind: 'always' })
   assert.equal(a.actions.length, 1)
-  assert.equal(a.actions[0].kind, 'ifDetected')
-  assert.equal(a.actions[0].trigger.kind, 'point')
-  assert.deepEqual(a.actions[0].then, [action('mouse')])
-  assert.deepEqual(a.actions[0].otherwise, [])
-
-  a.actions[0].then[0].dx = 40
-  assert.equal(b.actions[0].then[0].dx, 0)
+  assert.deepEqual(a.actions[0], action('mouse', { target: 'point' }))
+  assert.equal(a.interval, 33)
+  assert.equal(triggers.point, undefined)
+  a.actions[0].x = 0
+  assert.equal(b.actions[0].x, 400)
   assert.equal(trigger('yolo').class, null)
   assert.equal(trigger('yolo').region, null)
   assert.equal(trigger('template').threshold, 85)
@@ -132,7 +133,7 @@ test('normalizeTask upgrades legacy triggers and block actions while preserving 
   assert.deepEqual(normalized.actions[1].onTimeout, [{ kind: 'key', chord: 'Escape' }])
   assert.equal(normalized.actions[1].on_timeout, undefined)
   assert.equal(normalized.actions[1].timeout, 10000)
-  assert.equal(normalized.actions[1].interval, 250)
+  assert.equal(normalized.actions[1].interval, 33)
   assert.equal(normalized.actions[1].trigger.region, null)
   assert.deepEqual(normalized.actions[2].steps, [])
   assert.equal(normalized.actions[2].times, 3)
@@ -178,7 +179,7 @@ test('hasStepKind, collectTriggers, summarizeTaskTrigger, and cloneStep work rec
   ]
   const loopBlock = action('repeat')
   loopBlock.steps = [waitBlock]
-  task.actions.push(loopBlock)
+  task.actions.push({ ...action('ifDetected'), trigger: trigger('point') }, loopBlock)
 
   assert.equal(hasStepKind(task.actions, 'command'), true)
   assert.equal(hasStepKind(task.actions, ['key', 'text']), false)
@@ -193,7 +194,7 @@ test('hasStepKind, collectTriggers, summarizeTaskTrigger, and cloneStep work rec
   assert.deepEqual(collectMouseOffsets(waitBlock.then), [{ step: 1, dx: 12, dy: -8 }])
 
   assert.equal(summarizeTaskTrigger(task), '2 个条件块')
-  assert.equal(summarizeTaskTrigger(newTask('wayland-0')), '固定位置')
+  assert.equal(summarizeTaskTrigger(newTask('wayland-0')), '顺序执行')
 
   const cloned = cloneStep(loopBlock)
   cloned.steps[0].timeout = 5000
@@ -324,7 +325,7 @@ test('createTaskFromPreset builds game-click, detect-click, loop-click, and blan
   assert.equal(game.display, 'wayland-0')
   assert.deepEqual(game.trigger, { kind: 'always' })
   assert.equal(game.count, 0)
-  assert.equal(game.interval, 1000)
+  assert.equal(game.interval, 33)
   assert.equal(game.actions.length, 3)
   assert.equal(game.actions[0].kind, 'mouse')
   assert.equal(game.actions[0].target, 'current')
@@ -339,7 +340,7 @@ test('createTaskFromPreset builds game-click, detect-click, loop-click, and blan
 
   const detect = createTaskFromPreset('detect-click', 'wayland-1')
   assert.equal(detect.count, 0)
-  assert.equal(detect.interval, 500)
+  assert.equal(detect.interval, 33)
   assert.equal(detect.actions[0].kind, 'ifDetected')
   assert.equal(detect.actions[0].edge, true)
   assert.equal(detect.actions[0].then[0].target, 'hit')
@@ -352,8 +353,7 @@ test('createTaskFromPreset builds game-click, detect-click, loop-click, and blan
   assert.equal(loop.actions[1].ms, 300)
 
   const blank = createTaskFromPreset('blank', 'wayland-0')
-  assert.equal(blank.actions[0].kind, 'ifDetected')
-  assert.equal(blank.actions[0].trigger.kind, 'point')
+  assert.equal(blank.actions[0].target, 'point')
 })
 
 test('schemeToCssVars exports expressive tokens and theme persistence round-trips wallpaper fields', () => {
@@ -416,4 +416,31 @@ test('schemeToCssVars exports expressive tokens and theme persistence round-trip
     if (prevStorage === undefined) delete globalThis.localStorage
     else globalThis.localStorage = prevStorage
   }
+})
+
+test('named blocks persist nested steps and insert independent copies within depth limits', () => {
+  const values = new Map()
+  const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) }
+  const wait = action('waitUntil')
+  wait.onTimeout.push({ ...action('restart'), name: '重试' })
+  assert.equal(wait.interval, 33)
+  const steps = [{ ...action('repeat'), steps: [wait] }]
+  saveBlocks([{ name: '重试流程', steps }], storage)
+  wait.onTimeout.length = 0
+  const [block] = loadBlocks(storage)
+  assert.equal(block.name, '重试流程')
+  assert.equal(fitsStepDepth(block.steps, 5), true)
+  assert.equal(fitsStepDepth(block.steps, 6), false)
+  const inserted = cloneStep(block.steps)
+  inserted[0].steps[0].onTimeout[0].name = '改名'
+  assert.deepEqual(block.steps[0].steps[0].onTimeout, [{ kind: 'restart', name: '重试' }])
+})
+
+test('absolute mouse positions preserve zero and do not contribute hit offsets', () => {
+  const step = normalizeStep({ kind: 'mouse', target: 'point', x: 0, y: 25, name: '起点', button: 'move' })
+  assert.equal(step.x, 0)
+  assert.equal(step.y, 25)
+  assert.equal(step.name, '起点')
+  assert.equal(step.button, 'move')
+  assert.deepEqual(collectMouseOffsets([step]), [])
 })

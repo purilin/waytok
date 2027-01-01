@@ -1,6 +1,8 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import {
+  BookmarkPlus,
+  RotateCcw,
   ArrowUp,
   ArrowDown,
   Copy,
@@ -18,10 +20,12 @@ import {
   ChevronDown,
   GripVertical,
 } from 'lucide-vue-next'
-import { actions, action, cloneStep, triggers } from './tasks'
+import { actions, action, cloneStep, triggerLabel, MAX_ACTION_DEPTH } from './tasks'
 import { useCollapseHooks, useFlipLeaveHook } from './motion'
 import TriggerFields from './TriggerFields.vue'
 import MouseActionFields from './MouseActionFields.vue'
+import ContextMenu from './ContextMenu.vue'
+import BlockLibrary from './BlockLibrary.vue'
 import KeyRecorder from './KeyRecorder.vue'
 
 defineOptions({ name: 'StepList' })
@@ -36,10 +40,10 @@ const props = defineProps({
   upstreamHit: { type: Boolean, default: false },
 })
 
-const emit = defineEmits(['error', 'preview-trigger', 'select-trigger'])
+const emit = defineEmits(['pick-mouse', 'error', 'preview-trigger', 'select-trigger'])
 
 const BLOCK_KINDS = ['ifDetected', 'waitUntil', 'repeat']
-const LEAF_KINDS = ['mouse', 'key', 'text', 'wait', 'command']
+const LEAF_KINDS = ['mouse', 'key', 'text', 'wait', 'command', 'restart']
 
 const WAIT_PRESETS = [
   { ms: 100, label: '100ms' },
@@ -57,6 +61,8 @@ const TIMEOUT_PRESETS = [
 ]
 
 const POLL_PRESETS = [
+  { ms: 16, label: '16ms' },
+  { ms: 33, label: '33ms' },
   { ms: 100, label: '100ms' },
   { ms: 250, label: '250ms' },
   { ms: 500, label: '500ms' },
@@ -66,12 +72,47 @@ const icons = {
   ifDetected: GitBranch,
   waitUntil: Hourglass,
   repeat: Repeat,
+  restart: RotateCcw,
   mouse: MousePointer2,
   key: Keyboard,
   text: Type,
   wait: Timer,
   command: Terminal,
 }
+
+const stepMenu = ref(null)
+const library = ref(null)
+const headers = new WeakMap()
+const branches = [new WeakMap(), new WeakMap()]
+
+function openMenu(event, step, index) {
+  if (event.target.closest('textarea, input:not(.step-name)')) return
+  event.preventDefault()
+  if (props.disabled) return
+  stepMenu.value.open(event, [
+    { label: '复制步骤', action: () => duplicate(index) },
+    { label: '改名', action: () => headers.get(step)?.querySelector('.step-name').select() },
+    { label: '保存为预制块', action: () => library.value.open(step) },
+    { label: '删除步骤', action: () => remove(index), danger: true },
+  ])
+}
+
+async function locate([index, branch, ...rest]) {
+  const step = steps.value[index]
+  if (!step) return
+  const expanding = collapsedBlocks.value.delete(stepId(step))
+  await nextTick()
+  const header = headers.get(step)
+  if (expanding) {
+    const panel = header?.nextElementSibling
+    await Promise.allSettled((panel?.getAnimations?.() || []).map(animation => animation.finished))
+  }
+  if (rest.length) return branches[branch]?.get(step)?.locate(rest)
+  header?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  header?.animate([{ background: 'var(--md-primary-container)' }, { background: 'transparent' }], 1600)
+}
+
+defineExpose({ locate })
 
 const menu = ref(false)
 const addBarRef = ref(null)
@@ -127,7 +168,7 @@ function formatDurationHint(ms) {
 
 function triggerDetailSummary(trig) {
   if (!trig) return '条件'
-  const base = triggers[trig.kind] || trig.kind
+  const base = triggerLabel(trig.kind)
   if (trig.kind === 'template' || trig.kind === 'yolo') {
     const raw = (trig.path || '').trim()
     if (raw) {
@@ -301,6 +342,9 @@ onUnmounted(() => {
 
 <template>
   <div class="step-list-root" :class="{ 'is-nested': depth > 0 }">
+    <ContextMenu ref="stepMenu" />
+    <BlockLibrary ref="library" :steps="steps" :disabled="disabled" :depth="depth"
+      @error="$emit('error', $event)" @insert="steps.push(...$event)" />
     <TransitionGroup
       name="step-list"
       tag="div"
@@ -317,6 +361,7 @@ onUnmounted(() => {
           'is-drag-over': dragOverIndex === i && draggingIndex !== i,
         }"
         :style="{ '--stagger-i': i }"
+        @contextmenu.stop="openMenu($event, step, i)"
         @dragover="onDragOver($event, i)"
         @drop="onDrop($event, i)"
       >
@@ -339,7 +384,7 @@ onUnmounted(() => {
           @pointerdown.stop="isBlock(step.kind) && onBlockFocus(step)"
           @focusin.stop="isBlock(step.kind) && onBlockFocus(step)"
         >
-          <div class="step-head">
+          <div class="step-head" :ref="el => headers.set(step, el)">
             <span
               class="step-grip"
               :draggable="!disabled"
@@ -371,6 +416,8 @@ onUnmounted(() => {
 
             <span class="step-title-group">
               <span class="step-kind-name">{{ actions[step.kind] || step.kind }}</span>
+              <input class="step-name" v-model="step.name" placeholder="步骤名称" aria-label="步骤名称"
+                :title="step.name || '命名步骤'" maxlength="80" :disabled="disabled" @keydown.enter.prevent="$event.target.blur()" />
               <span v-if="isBlock(step.kind)" class="step-summary-chip">
                 {{ blockSummary(step) }}
               </span>
@@ -381,6 +428,9 @@ onUnmounted(() => {
             </span>
 
             <div class="step-controls">
+              <button type="button" class="icon" title="保存为预制块" :disabled="disabled" @click="library.open(step)">
+                <BookmarkPlus />
+              </button>
               <button
                 v-ripple.center
                 type="button"
@@ -452,6 +502,8 @@ onUnmounted(() => {
                     <span class="branch-pill is-then">命中后执行 · {{ step.then.length }} 步</span>
                   </div>
                   <StepList
+                    :ref="el => branches[0].set(step, el)"
+                    @pick-mouse="$emit('pick-mouse', $event)"
                     v-model="step.then"
                     :display="display"
                     :depth="depth + 1"
@@ -480,6 +532,8 @@ onUnmounted(() => {
                       </button>
                     </div>
                     <StepList
+                      :ref="el => branches[1].set(step, el)"
+                      @pick-mouse="$emit('pick-mouse', $event)"
                       v-model="step.otherwise"
                       :display="display"
                       :depth="depth + 1"
@@ -555,7 +609,7 @@ onUnmounted(() => {
                       <input
                         type="number"
                         required
-                        min="50"
+                        min="16"
                         max="60000"
                         class="mono"
                         v-model.number="step.interval"
@@ -585,6 +639,8 @@ onUnmounted(() => {
                     <span class="branch-pill is-then">出现后执行 · {{ step.then.length }} 步</span>
                   </div>
                   <StepList
+                    :ref="el => branches[0].set(step, el)"
+                    @pick-mouse="$emit('pick-mouse', $event)"
                     v-model="step.then"
                     :display="display"
                     :depth="depth + 1"
@@ -615,6 +671,8 @@ onUnmounted(() => {
                       </button>
                     </div>
                     <StepList
+                      :ref="el => branches[1].set(step, el)"
+                      @pick-mouse="$emit('pick-mouse', $event)"
                       v-model="step.onTimeout"
                       :display="display"
                       :depth="depth + 1"
@@ -665,6 +723,8 @@ onUnmounted(() => {
                     <span class="branch-pill is-repeat">循环体 · {{ step.steps.length }} 步</span>
                   </div>
                   <StepList
+                    :ref="el => branches[0].set(step, el)"
+                    @pick-mouse="$emit('pick-mouse', $event)"
                     v-model="step.steps"
                     :display="display"
                     :depth="depth + 1"
@@ -685,6 +745,7 @@ onUnmounted(() => {
             <MouseActionFields
               v-model="steps[i]"
               :disabled="disabled"
+              @pick-mouse="$emit('pick-mouse', $event)"
               :has-upstream-hit="stepHasUpstreamHit(i)"
             />
           </template>
@@ -738,6 +799,10 @@ onUnmounted(() => {
             </div>
           </div>
 
+          <small v-else-if="step.kind === 'restart'">
+            跳出所有循环与分支，跳过剩余步骤，从任务入口重新检测。本轮不计完成次数。
+          </small>
+
           <!-- Leaf: command -->
           <label v-else-if="step.kind === 'command'">
             Shell 命令
@@ -772,6 +837,9 @@ onUnmounted(() => {
           <Plus />{{ depth === 0 ? '添加步骤' : '添加子步骤' }}
         </button>
 
+        <button type="button" class="outline sm" :disabled="disabled" @click="menu = false; library.open()">
+          <BookmarkPlus />预制块
+        </button>
         <div class="quick-add-strip" role="group" aria-label="快速添加">
           <button
             v-ripple
@@ -792,7 +860,7 @@ onUnmounted(() => {
             + 等待
           </button>
           <button
-            v-if="depth < 5"
+            v-if="depth < MAX_ACTION_DEPTH - 1"
             v-ripple
             type="button"
             class="quick-add-chip"
@@ -806,7 +874,7 @@ onUnmounted(() => {
 
       <Transition name="pop">
         <div v-if="menu" class="add-step-menu">
-          <div v-if="depth < 5">
+          <div v-if="depth < MAX_ACTION_DEPTH - 1">
             <div class="add-step-group-label">触发与流程块</div>
             <div class="choices">
               <button
@@ -842,3 +910,17 @@ onUnmounted(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+.step-head { flex-wrap: wrap; }
+.step-title-group { flex: 1 1 160px; }
+.step-head .step-name {
+  min-width: 80px;
+  max-width: 180px;
+  flex: 1 1 100px;
+  min-height: 28px;
+  padding: 3px 8px;
+  font: var(--md-type-label-md);
+}
+.step-name:placeholder-shown:not(:focus) { background: transparent; }
+</style>

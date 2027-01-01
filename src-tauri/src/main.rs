@@ -3,7 +3,10 @@ use std::{
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::PathBuf,
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{
@@ -11,16 +14,114 @@ use tauri::{
     ipc::{InvokeBody, Request},
 };
 use waytok_core::{
-    desktop::{Display, capture, displays},
+    desktop::{Display, LiveCapturer, capture, displays},
     model::{Region, Task, TemplateMode, Trigger, default_template_threshold},
-    runner::{MouseOffset, Preview, Runner, Status, preview_image},
+    runner::{
+        MouseOffset, Preview, Runner, Status, detect_with_detector, encode_preview_jpeg,
+        preview_image,
+    },
     vision::{Detector, RgbImage, crop_to_png, load_rgb},
     wallpaper::{WallpaperTheme, extract_wallpaper_theme},
 };
 
 type Reply<T> = Result<T, String>;
 
-struct FrameCache(Mutex<Option<RgbImage>>);
+struct FrameCache(Mutex<Option<Arc<RgbImage>>>);
+
+#[derive(Default)]
+struct LiveState(Mutex<LiveSession>);
+
+#[derive(Default)]
+struct LiveSession {
+    stream: Option<Stream>,
+    stop: Arc<AtomicBool>,
+}
+
+struct Stream {
+    display: String,
+    source: LiveCapturer,
+    detector: Option<(Trigger, Detector)>,
+}
+
+impl LiveState {
+    fn stop(&self) {
+        let previous = std::mem::take(&mut *self.0.lock().unwrap());
+        previous.stop.store(true, Ordering::Release);
+    }
+}
+
+fn packet(metadata: &[u8], jpeg: &[u8]) -> tauri::ipc::Response {
+    let mut data = Vec::with_capacity(4 + metadata.len() + jpeg.len());
+    data.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
+    data.extend_from_slice(metadata);
+    data.extend_from_slice(jpeg);
+    tauri::ipc::Response::new(data)
+}
+
+#[tauri::command]
+async fn live_frame(
+    display: String,
+    trigger: Option<Trigger>,
+    offsets: Option<Vec<MouseOffset>>,
+    live: State<'_, LiveState>,
+    cache: State<'_, FrameCache>,
+    runner: State<'_, Runner>,
+) -> Reply<tauri::ipc::Response> {
+    // The frontend requests one frame at a time. Move the stream to the
+    // worker so starting a task or closing the window never waits on inference.
+    let (previous, stop) = {
+        let mut session = live.0.lock().unwrap();
+        if runner.status().running {
+            return Err("任务运行中，实时预览已暂停".into());
+        }
+        (session.stream.take(), session.stop.clone())
+    };
+    let cancel = stop.clone();
+    let (response, image, stream) = tauri::async_runtime::spawn_blocking(move || -> Reply<_> {
+        let mut stream = match previous {
+            Some(stream) if stream.display == display => stream,
+            _ => Stream {
+                source: LiveCapturer::open(&display, &stop).map_err(|e| format!("{e:#}"))?,
+                display,
+                detector: None,
+            },
+        };
+        if stream.detector.as_ref().map(|(t, _)| t) != trigger.as_ref() {
+            stream.detector = match trigger {
+                Some(t) => {
+                    let d = Detector::new(&t).map_err(|e| format!("{e:#}"))?;
+                    Some((t, d))
+                }
+                None => None,
+            };
+        }
+        let img = stream.source.capture(&stop).map_err(|e| format!("{e:#}"))?;
+        let meta = detect_with_detector(
+            &img,
+            stream.detector.as_ref().map(|(_, d)| d),
+            offsets.as_deref().unwrap_or_default(),
+            &stop,
+        )
+        .map_err(|e| format!("{e:#}"))?;
+        let metadata = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
+        let jpeg = encode_preview_jpeg(&img, 1280, 78).map_err(|e| e.to_string())?;
+        Ok((packet(&metadata, &jpeg), Arc::new(img), stream))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let mut session = live.0.lock().unwrap();
+    if cancel.load(Ordering::Acquire) {
+        return Err("实时预览已停止".into());
+    }
+    session.stream = Some(stream);
+    *cache.0.lock().unwrap() = Some(image);
+    Ok(response)
+}
+
+#[tauri::command]
+fn live_stop(live: State<LiveState>) {
+    live.stop();
+}
 
 #[tauri::command]
 async fn sessions() -> Reply<Vec<Display>> {
@@ -56,13 +157,19 @@ async fn inspect(
     };
 
     let (preview, new_frame) =
-        tauri::async_runtime::spawn_blocking(move || -> Reply<(Preview, Option<RgbImage>)> {
+        tauri::async_runtime::spawn_blocking(move || -> Reply<(Preview, Option<Arc<RgbImage>>)> {
             let (img, should_cache) = if let Some(path) = image_path {
-                (load_rgb(&path).map_err(|e| format!("{e:#}"))?, true)
+                (
+                    Arc::new(load_rgb(&path).map_err(|e| format!("{e:#}"))?),
+                    true,
+                )
             } else if let Some(img) = cached {
                 (img, false)
             } else {
-                (capture(&display).map_err(|e| format!("{e:#}"))?, true)
+                (
+                    Arc::new(capture(&display).map_err(|e| format!("{e:#}"))?),
+                    true,
+                )
             };
             let preview = preview_image(&img, trigger, offsets.as_deref().unwrap_or_default())
                 .map_err(|e| format!("{e:#}"))?;
@@ -161,7 +268,8 @@ fn write_template(dir: PathBuf, stamp: u128, png: &[u8]) -> Reply<String> {
 }
 
 #[tauri::command]
-fn start(task: Task, runner: State<Runner>) -> Reply<()> {
+fn start(task: Task, runner: State<Runner>, live: State<LiveState>) -> Reply<()> {
+    live.stop();
     runner.start(task).map_err(|e| e.to_string())
 }
 
@@ -199,11 +307,13 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(runner)
+        .manage(LiveState::default())
         .manage(FrameCache(Mutex::new(None)))
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 let runner = window.state::<Runner>();
                 runner.stop();
+                window.state::<LiveState>().stop();
                 for _ in 0..20 {
                     if !runner.status().running {
                         break;
@@ -216,6 +326,8 @@ fn main() {
             sessions,
             wallpaper_theme,
             inspect,
+            live_frame,
+            live_stop,
             crop_cached_frame,
             save_template,
             start,

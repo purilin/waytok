@@ -28,7 +28,6 @@ const props = defineProps({
 const emit = defineEmits(['error', 'open-preview'])
 
 const icons = {
-  point: Crosshair,
   color: Pipette,
   template: Image,
   yolo: ScanFace,
@@ -136,7 +135,9 @@ function openPreview(mode) {
     </div>
 
     <Transition name="md-panel-fade" mode="out-in">
-      <div v-if="t.kind === 'point'" key="point" class="trigger-kind-panel">
+      <small v-if="t.kind === 'always'">流程块需要检测条件，请选择颜色、图片模板或 YOLO。</small>
+      <div v-else-if="t.kind === 'point'" key="point" class="trigger-kind-panel">
+        <small>旧版固定位置触发器仍可使用。新流程请在鼠标步骤中选择「指定坐标」。</small>
         <div class="trigger-readout-strip">
           <span class="readout-pill mono">
             <Crosshair class="mini-icon" />({{ t.x ?? 0 }}, {{ t.y ?? 0 }})
@@ -504,3 +505,9 @@ function openPreview(mode) {
     </div>
   </div>
 </template>
+
+<style scoped>
+.trigger-fields .tiles {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 108px), 1fr));
+}
+</style>

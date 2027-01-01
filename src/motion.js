@@ -1,5 +1,5 @@
 // Material Design 3 Expressive Motion Primitives for Vue 3
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 export function prefersReducedMotion() {
   return (
@@ -84,7 +84,7 @@ export function useSlidingIndicator(containerRef, activeSelector = '.active', ax
 
   function sync() {
     if (typeof window === 'undefined') return
-    if (rafId) cancelAnimationFrame(rafId)
+    if (rafId) return
     rafId = requestAnimationFrame(() => {
       rafId = null
       measure()
@@ -116,7 +116,7 @@ export function useSlidingIndicator(containerRef, activeSelector = '.active', ax
     }
 
     if (typeof ResizeObserver !== 'undefined') {
-      resizeObserver = new ResizeObserver(() => measure())
+      resizeObserver = new ResizeObserver(sync)
       resizeObserver.observe(el)
     }
 
@@ -130,8 +130,7 @@ export function useSlidingIndicator(containerRef, activeSelector = '.active', ax
       })
     }
 
-    measure()
-    nextTick(() => measure())
+    sync()
   }
 
   watch(

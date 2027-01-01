@@ -531,22 +531,43 @@ fn push_peak(peaks: &mut Vec<(u32, u32, f32)>, x: u32, y: u32, score: f32, limit
     }
 }
 
-fn build_frame_pyramid(base: &RgbImage) -> Vec<RgbImage> {
-    let mut pyr = vec![base.clone()];
-    for _ in 0..3 {
+// The search only needs factors of two. A 2×2 box average avoids a floating
+// point resampling pass and keeps the coarse coordinates aligned on odd widths.
+fn half_size(img: &RgbImage) -> RgbImage {
+    let (w, h) = img.dimensions();
+    let mut out = RgbImage::new(w / 2, h / 2);
+    let stride = w as usize * 3;
+    for (pair, dest) in img
+        .as_raw()
+        .chunks_exact(stride * 2)
+        .zip(out.chunks_exact_mut((w / 2) as usize * 3))
+    {
+        let (a, b) = pair.split_at(stride);
+        for ((p, q), dst) in a
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<6>().0.iter())
+            .zip(dest.as_chunks_mut::<3>().0)
+        {
+            for c in 0..3 {
+                dst[c] = ((p[c] as u16 + p[c + 3] as u16 + q[c] as u16 + q[c + 3] as u16 + 2) >> 2)
+                    as u8;
+            }
+        }
+    }
+    out
+}
+
+fn build_frame_pyramid(base: &RgbImage) -> Vec<std::borrow::Cow<'_, RgbImage>> {
+    let mut pyr = vec![std::borrow::Cow::Borrowed(base)];
+    for _ in 0..4 {
         let prev = pyr.last().unwrap();
         let (pw, ph) = prev.dimensions();
         if pw < 32 || ph < 32 {
             break;
         }
-        let nw = (pw / 2).max(1);
-        let nh = (ph / 2).max(1);
-        pyr.push(imageops::resize(
-            prev,
-            nw,
-            nh,
-            imageops::FilterType::Triangle,
-        ));
+        pyr.push(std::borrow::Cow::Owned(half_size(prev)));
     }
     pyr
 }
@@ -613,8 +634,59 @@ fn match_exact(
     Ok(best)
 }
 
+// Score neighbouring windows together. Each template pixel now reads one
+// contiguous span of the frame, letting LLVM vectorize across candidates.
+// Only the coarse pass uses f32; final verification still scores every
+// opaque pixel with the original f64 metric.
+fn score_span<const N: usize>(
+    raw: &[u8],
+    fw: usize,
+    x: u32,
+    y: u32,
+    set: &PreparedSet,
+    tol: u8,
+) -> [f32; N] {
+    let mut err = [0u32; N];
+    let mut sum = [0f32; N];
+    let mut squares = [0f32; N];
+    let mut dot = [0f32; N];
+    for p in &set.pixels {
+        let idx = ((y + p.y) as usize * fw + (x + p.x) as usize) * 3;
+        let pixels = &raw[idx..idx + 3 * N];
+        for i in 0..N {
+            let r = pixels[i * 3];
+            let g = pixels[i * 3 + 1];
+            let b = pixels[i * 3 + 2];
+            err[i] += r.abs_diff(p.r).saturating_sub(tol) as u32
+                + g.abs_diff(p.g).saturating_sub(tol) as u32
+                + b.abs_diff(p.b).saturating_sub(tol) as u32;
+            if set.use_zncc {
+                let l = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32 - 128.;
+                sum[i] += l;
+                squares[i] += l * l;
+                dot[i] += l * p.luma_centered as f32;
+            }
+        }
+    }
+    let n = set.pixels.len() as f32;
+    std::array::from_fn(|i| {
+        let color = 1. - err[i] as f32 / (n * 765.);
+        if !set.use_zncc {
+            return color;
+        }
+        let var = (squares[i] - sum[i] * sum[i] / n).max(0.);
+        let denom = (var * set.luma_norm_sq as f32).sqrt();
+        let corr = if denom > 1e-6 {
+            (dot[i] / denom).clamp(0., 1.)
+        } else {
+            0.
+        };
+        0.65 * corr + 0.35 * color
+    })
+}
+
 fn match_pyramid(
-    frame_pyr: &[RgbImage],
+    frame_pyr: &[std::borrow::Cow<'_, RgbImage>],
     tile: &RgbaImage,
     tol: u8,
     stop: &AtomicBool,
@@ -658,7 +730,7 @@ fn match_pyramid(
             tpl_imgs.last().unwrap().dimensions()
         };
         let f_dim = frame_pyr[level - 1].dimensions();
-        let should_downscale = pw.min(ph) >= 12 && (pw.max(ph) > 40 || f_dim.0.max(f_dim.1) > 320);
+        let should_downscale = pw.min(ph) >= 6 && (pw.max(ph) > 40 || f_dim.0.max(f_dim.1) > 96);
         if !should_downscale {
             break;
         }
@@ -702,6 +774,14 @@ fn match_pyramid(
     loop {
         crate::desktop::check(stop)?;
         let mut x = 0u32;
+        const LANES: usize = 16;
+        while stride == 1 && max_x - x >= LANES as u32 {
+            let scores = score_span::<LANES>(top_raw, top_fw, x, y, coarse_set, tol);
+            for (dx, s) in scores.into_iter().enumerate() {
+                push_peak(&mut peaks, x + dx as u32, y, s, 16, sep);
+            }
+            x += LANES as u32;
+        }
         loop {
             let s = score_set(top_raw, top_fw, x, y, coarse_set, tol);
             push_peak(&mut peaks, x, y, s, 16, sep);
@@ -805,6 +885,47 @@ fn make_template_hit(x: u32, y: u32, w: u32, h: u32, score: f32) -> Hit {
     }
 }
 
+// For native screenshots the template is often a literal crop. Test a few
+// separated pixels first, then confirm complete rows byte-for-byte. A bounded
+// number of verifications prevents a uniform background dominating the scan.
+// Always fall through to the regular detector for noise or transparency.
+fn find_crop(frame: &RgbImage, tile: &RgbaImage, stop: &AtomicBool) -> Result<Option<Hit>> {
+    let (w, h) = frame.dimensions();
+    let (tw, th) = tile.dimensions();
+    if tw > w || th > h || tw < 3 || th < 3 || tile.pixels().any(|p| p[3] != 255) {
+        return Ok(None);
+    }
+    let rgb: Vec<[u8; 3]> = tile.pixels().map(|p| [p[0], p[1], p[2]]).collect();
+    let (stride, width) = (w as usize, tw as usize);
+    let pixels = frame.as_raw().as_chunks::<3>().0;
+    let mid = th as usize / 2 * stride + width / 2;
+    let last = (th as usize - 1) * stride + width - 1;
+    let mut attempts = 0;
+    for y in 0..=h - th {
+        crate::desktop::check(stop)?;
+        let row = &pixels[y as usize * stride..];
+        for (x, pixel) in row[..=stride - width].iter().enumerate() {
+            if *pixel != rgb[0]
+                || row[x + mid] != rgb[th as usize / 2 * width + width / 2]
+                || row[x + last] != rgb[rgb.len() - 1]
+            {
+                continue;
+            }
+            if rgb.chunks_exact(width).enumerate().all(|(dy, expected)| {
+                let start = dy * stride + x;
+                &row[start..start + width] == expected
+            }) {
+                return Ok(Some(make_template_hit(x as u32, y, tw, th, 1.0)));
+            }
+            attempts += 1;
+            if attempts == 64 {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn detect_template(
     img: &RgbImage,
     tile: &RgbaImage,
@@ -830,6 +951,20 @@ fn detect_template(
     let (sw, sh) = search.dimensions();
     let (tw, th) = tile.dimensions();
     ensure!(tw > 0 && th > 0, "模板图片尺寸无效");
+
+    if mode != TemplateMode::Exact
+        && let Some(hit) = find_crop(search, tile, stop)?
+    {
+        let hit = hit.translate(ox, oy);
+        return Ok(DetectReport {
+            hit: Some(hit),
+            best: Some(hit),
+            hits: vec![hit],
+            region: roi,
+            elapsed_ms: 0,
+            note: "缩放 1.00× · 相似度 100.0%".into(),
+        });
+    }
 
     match mode {
         TemplateMode::Exact => {
@@ -905,53 +1040,64 @@ fn detect_template(
                 1.0, 0.8, 1.25, 0.667, 1.5, 0.625, 1.6, 0.5, 2.0, 0.75, 0.9, 1.1, 1.33, 1.75,
             ]);
 
-            let eval_scale = |s: f32,
-                              seen: &mut HashSet<(u32, u32)>,
-                              best: &mut Option<(Hit, f32)>|
-             -> Result<bool> {
-                crate::desktop::check(stop)?;
-                if !s.is_finite() || s <= 0.0 {
-                    return Ok(false);
-                }
+            let mut dimensions = |s: f32| {
                 let nw = (tw as f32 * s).round() as u32;
                 let nh = (th as f32 * s).round() as u32;
-                if nw < 4 || nh < 4 || nw > sw || nh > sh || !seen.insert((nw, nh)) {
-                    return Ok(false);
-                }
-                let resized = if nw == tw && nh == th {
-                    tile.clone()
-                } else {
-                    imageops::resize(tile, nw, nh, imageops::FilterType::Triangle)
-                };
-                if let Some((x, y, score)) = match_pyramid(&frame_pyr, &resized, tol, stop)? {
-                    let h = make_template_hit(x, y, nw, nh, score);
-                    if best.is_none_or(|(b, _)| score > b.score) {
-                        *best = Some((h, s));
-                    }
-                    if score >= early_accept {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
+                (nw >= 4 && nh >= 4 && nw <= sw && nh <= sh && seen_dims.insert((nw, nh)))
+                    .then_some((nw, nh, s))
+            };
+            let eval_scale = |(nw, nh, scale): (u32, u32, f32)| -> Result<Option<(Hit, f32)>> {
+                crate::desktop::check(stop)?;
+                let resized = imageops::resize(tile, nw, nh, imageops::FilterType::Triangle);
+                Ok(match_pyramid(&frame_pyr, &resized, tol, stop)?
+                    .map(|(x, y, score)| (make_template_hit(x, y, nw, nh, score), scale)))
             };
 
+            // Share one frame pyramid across scales. Merge in the original order
+            // so early acceptance and ties stay deterministic. Avoid concurrent
+            // full-size prepared templates when memory would dominate.
+            let scales: Vec<_> = scales.into_iter().filter_map(&mut dimensions).collect();
+            let workers = if sw as u64 * sh as u64 >= 65_536 && tw as u64 * th as u64 <= 100_000 {
+                std::thread::available_parallelism().map_or(1, |n| n.get().min(6))
+            } else {
+                1
+            };
             let mut accepted_early = false;
-            for s in scales {
-                if eval_scale(s, &mut seen_dims, &mut best_candidate)? {
-                    accepted_early = true;
-                    break;
+            'batches: for batch in scales.chunks(workers) {
+                let results = std::thread::scope(|scope| {
+                    let handles: Vec<_> = batch[1..]
+                        .iter()
+                        .map(|&dims| scope.spawn(move || eval_scale(dims)))
+                        .collect();
+                    let mut results = vec![eval_scale(batch[0])];
+                    results.extend(handles.into_iter().map(|h| h.join().unwrap()));
+                    results
+                });
+                for result in results {
+                    if let Some((hit, scale)) = result?
+                        && best_candidate.is_none_or(|(b, _)| hit.score > b.score)
+                    {
+                        best_candidate = Some((hit, scale));
+                        if hit.score >= early_accept {
+                            accepted_early = true;
+                            break 'batches;
+                        }
+                    }
                 }
             }
-
-            // 3. Refine around best scale (±5%) if close to threshold or below early_accept.
             if !accepted_early
                 && let Some((b, best_s)) = best_candidate
                 && b.score >= (threshold - 0.15).max(0.4)
-                && b.score < early_accept
             {
                 for factor in [0.95_f32, 1.05_f32] {
-                    if eval_scale(best_s * factor, &mut seen_dims, &mut best_candidate)? {
-                        break;
+                    if let Some(dims) = dimensions(best_s * factor)
+                        && let Some((hit, scale)) = eval_scale(dims)?
+                        && best_candidate.is_none_or(|(b, _)| hit.score > b.score)
+                    {
+                        best_candidate = Some((hit, scale));
+                        if hit.score >= early_accept {
+                            break;
+                        }
                     }
                 }
             }
@@ -1269,6 +1415,35 @@ mod tests {
                     Rgb([30, 120, 220])
                 };
                 img.put_pixel(ox + x, oy + y, px);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "run with --release --ignored --nocapture for timing"]
+    fn benchmark_template_detection() {
+        let frame = synthetic_scene(2560, 1440);
+        let mut scene = frame.clone();
+        draw_badge(&mut scene, 1801, 987, 64, 48);
+        let tile = to_rgba(&imageops::crop_imm(&scene, 1801, 987, 64, 48).to_image());
+        for mode in [TemplateMode::Fast, TemplateMode::Auto] {
+            let detector = Detector::Template {
+                image: tile.clone(),
+                tolerance: 12,
+                threshold: 0.85,
+                mode,
+                region: None,
+            };
+            for (input, present) in [(&frame, false), (&scene, true)] {
+                let start = Instant::now();
+                for _ in 0..3 {
+                    let hit = detector.find(input).unwrap();
+                    assert_eq!(hit.map(|h| (h.x, h.y)), present.then_some((1833, 1011)));
+                }
+                eprintln!(
+                    "{mode:?} present={present} average {:?}",
+                    start.elapsed() / 3
+                );
             }
         }
     }

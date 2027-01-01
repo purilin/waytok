@@ -103,7 +103,7 @@ impl SessionGuard {
     pub fn acquire(display: &str) -> Result<Self> {
         Self::at(&runtime()?, display)
     }
-    fn at(dir: &Path, display: &str) -> Result<Self> {
+    pub(crate) fn at(dir: &Path, display: &str) -> Result<Self> {
         ensure!(valid(display), "会话名称无效");
         let socket = dir.join(display);
         let original = open_socket(&socket).with_context(|| format!("找不到会话 {display}"))?;
@@ -185,22 +185,67 @@ pub fn capture(display: &str) -> Result<RgbImage> {
 }
 
 pub(crate) fn capture_cancellable(display: &str, stop: &AtomicBool) -> Result<RgbImage> {
-    check(stop)?;
-    ensure!(valid(display), "找不到会话 {display}");
-    let dir = runtime()?;
-    let socket =
-        open_socket(&dir.join(display)).with_context(|| format!("找不到会话 {display}"))?;
-    let connection = connect(&socket)?;
-    let (globals, _, _) = Registry::read(&connection, stop)?;
-    drop(connection);
-    if !globals.capture && globals.gamescope_control.is_some_and(|v| v >= 3) {
-        return gamescope::capture(&socket, &dir, stop);
+    LiveCapturer::open(display, stop)?.capture(stop)
+}
+
+pub struct LiveCapturer {
+    display: String,
+    backend: CaptureBackend,
+}
+
+enum CaptureBackend {
+    Wayland(Box<crate::screencopy::Capturer>),
+    Gamescope(gamescope::Capturer),
+    Grim,
+}
+
+impl LiveCapturer {
+    pub fn open(display: &str, stop: &AtomicBool) -> Result<Self> {
+        check(stop)?;
+        ensure!(valid(display), "找不到会话 {display}");
+        let dir = runtime()?;
+        let socket =
+            open_socket(&dir.join(display)).with_context(|| format!("找不到会话 {display}"))?;
+        let connection = connect(&socket)?;
+        let (globals, _, _) = Registry::read(&connection, stop)?;
+        let backend = if !globals.capture && globals.gamescope_control.is_some_and(|v| v >= 3) {
+            CaptureBackend::Gamescope(gamescope::Capturer::open(
+                connect_stream(&socket)?,
+                dir,
+                stop,
+            )?)
+        } else if let Ok(native) = crate::screencopy::Capturer::open(connection, stop) {
+            CaptureBackend::Wayland(Box::new(native))
+        } else {
+            check(stop)?;
+            CaptureBackend::Grim
+        };
+        Ok(Self {
+            display: display.into(),
+            backend,
+        })
     }
-    let mut cmd = command(display, "grim");
-    cmd.args(["-s", "1", "-t", "ppm", "-"]);
-    let bytes = read_frame(cmd, stop)?;
-    check(stop)?;
-    Ok(image::load_from_memory_with_format(&bytes, image::ImageFormat::Pnm)?.into_rgb8())
+
+    pub fn capture(&mut self, stop: &AtomicBool) -> Result<RgbImage> {
+        check(stop)?;
+        match &mut self.backend {
+            CaptureBackend::Gamescope(gs) => return gs.capture(stop),
+            CaptureBackend::Wayland(native) => match native.capture(stop) {
+                Ok(image) => return Ok(image),
+                Err(_) => {
+                    self.backend = CaptureBackend::Grim;
+                    check(stop)?;
+                }
+            },
+            CaptureBackend::Grim => {}
+        }
+        let display = &self.display;
+        let mut cmd = command(display, "grim");
+        cmd.args(["-s", "1", "-t", "ppm", "-"]);
+        let bytes = read_frame(cmd, stop)?;
+        check(stop)?;
+        Ok(image::load_from_memory_with_format(&bytes, image::ImageFormat::Pnm)?.into_rgb8())
+    }
 }
 
 fn read_frame(mut cmd: Command, stop: &AtomicBool) -> Result<Vec<u8>> {
@@ -264,7 +309,7 @@ impl Dispatch<WlCallback, ()> for SyncDone {
 }
 
 // A compositor may stop responding while its socket remains open.
-fn sync(connection: &Connection, stop: &AtomicBool) -> Result<()> {
+pub(crate) fn sync(connection: &Connection, stop: &AtomicBool) -> Result<()> {
     let queue = connection.new_event_queue::<SyncDone>();
     connection.display().sync(&queue.handle(), ());
     connection.flush()?;
@@ -275,10 +320,24 @@ fn wait_for_sync(
     mut queue: wayland_client::EventQueue<SyncDone>,
     stop: &AtomicBool,
 ) -> Result<()> {
+    dispatch_until(connection, &mut queue, &mut SyncDone(false), stop, |s| s.0)
+}
+
+pub(crate) fn dispatch_until<S: 'static>(
+    connection: &Connection,
+    queue: &mut wayland_client::EventQueue<S>,
+    state: &mut S,
+    stop: &AtomicBool,
+    done: impl Fn(&S) -> bool,
+) -> Result<()> {
     use std::os::fd::AsRawFd;
-    let mut state = SyncDone(false);
     let deadline = Instant::now() + Duration::from_secs(2);
-    while !state.0 {
+    loop {
+        queue.dispatch_pending(state)?;
+        if done(state) {
+            return Ok(());
+        }
+        connection.flush()?;
         check(stop)?;
         ensure!(Instant::now() < deadline, "Wayland 会话响应超时");
         if let Some(guard) = connection.prepare_read() {
@@ -301,9 +360,7 @@ fn wait_for_sync(
                 }
             }
         }
-        queue.dispatch_pending(&mut state)?;
     }
-    Ok(())
 }
 impl Dispatch<wl_registry::WlRegistry, ()> for Registry {
     fn event(
@@ -568,9 +625,16 @@ pub fn perform(
             dx,
             dy,
             hold,
+            x,
+            y,
+            ..
         } => {
             let position = match mode {
                 MouseTarget::Current => None,
+                MouseTarget::Point => {
+                    ensure!(*x < size.0 && *y < size.1, "指定坐标超出屏幕");
+                    Some((*x, *y, size))
+                }
                 MouseTarget::Hit => {
                     if let Some(h) = hit {
                         let (x, y) = target(h, *dx, *dy, size)?;
@@ -586,8 +650,8 @@ pub fn perform(
                 .context("未连接虚拟鼠标")?
                 .send(*button, position, *hold, stop)
         }
-        Action::Wait { ms } => wait(*ms, stop),
-        Action::Key { chord } => {
+        Action::Wait { ms, .. } => wait(*ms, stop),
+        Action::Key { chord, .. } => {
             if let Some(m) = mouse {
                 if let MouseBackend::Gamescope { session, .. } = &m.backend {
                     return session.lock().unwrap().send_key_chord(chord, stop);
@@ -601,7 +665,7 @@ pub fn perform(
             c.args(key_args(chord)?);
             run(c, stop)
         }
-        Action::Text { text } => {
+        Action::Text { text, .. } => {
             if let Some(m) = mouse {
                 if let MouseBackend::Gamescope {
                     session,
@@ -628,14 +692,17 @@ pub fn perform(
             c.args(["--", text]);
             run(c, stop)
         }
-        Action::Command { script } => {
+        Action::Command { script, .. } => {
             let mut c = command(display, "sh");
             c.args(["-c", script])
                 .env("WAYTOK_X", hit.map_or(0, |h| h.x).to_string())
                 .env("WAYTOK_Y", hit.map_or(0, |h| h.y).to_string());
             run(c, stop)
         }
-        Action::IfDetected { .. } | Action::WaitUntil { .. } | Action::Repeat { .. } => {
+        Action::IfDetected { .. }
+        | Action::WaitUntil { .. }
+        | Action::Repeat { .. }
+        | Action::Restart { .. } => {
             bail!("流程控制动作需由任务执行器处理")
         }
     }
@@ -702,6 +769,43 @@ mod tests {
         });
     }
     #[test]
+    #[ignore = "requires a running single-output Wayland compositor"]
+    fn live_screencopy() {
+        let stop = AtomicBool::new(false);
+        let mut live = LiveCapturer::open(&env::var("WAYLAND_DISPLAY").unwrap(), &stop).unwrap();
+        let start = Instant::now();
+        for _ in 0..30 {
+            let frame = live.capture(&stop).unwrap();
+            assert!(matches!(live.backend, CaptureBackend::Wayland(_)));
+            assert!(frame.width() > 0 && frame.height() > 0);
+        }
+        eprintln!("30 frames, mean {:?}", start.elapsed() / 30);
+    }
+    #[test]
+    fn point_checks_bounds_without_a_hit() {
+        fn assert_send<T: Send>() {}
+        assert_send::<LiveCapturer>();
+        let action = Action::Mouse {
+            name: None,
+            x: 10,
+            y: 20,
+            button: Button::Move,
+            target: MouseTarget::Point,
+            dx: 999,
+            dy: 999,
+            hold: 0,
+        };
+        let stop = AtomicBool::new(false);
+        let error = |size| {
+            perform("wayland-test", None, &action, None, size, &stop)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(error((10, 21)).contains("超出屏幕"));
+        assert!(error((11, 20)).contains("超出屏幕"));
+        assert!(error((11, 21)).contains("未连接虚拟鼠标"));
+    }
+    #[test]
     fn offsets_do_not_wrap() {
         let hit = Hit {
             x: 0,
@@ -759,6 +863,9 @@ mod tests {
 
         // Hit mode with non-zero offset and no upstream hit errors before requiring mouse.
         let offset_click = Action::Mouse {
+            name: None,
+            x: 0,
+            y: 0,
             button: Button::Left,
             target: MouseTarget::Hit,
             dx: 10,
@@ -772,6 +879,9 @@ mod tests {
 
         // Hit mode with Move and no upstream hit also errors.
         let move_only = Action::Mouse {
+            name: None,
+            x: 0,
+            y: 0,
             button: Button::Move,
             target: MouseTarget::Hit,
             dx: 0,
@@ -785,6 +895,9 @@ mod tests {
 
         // Hit mode with dx=0, dy=0 and non-Move gracefully falls back to in-place click (reaches mouse check).
         let zero_offset_click = Action::Mouse {
+            name: None,
+            x: 0,
+            y: 0,
             button: Button::Left,
             target: MouseTarget::Hit,
             dx: 0,
@@ -798,6 +911,9 @@ mod tests {
 
         // Current mode does not need hit or frame size (reaches mouse check directly).
         let in_place = Action::Mouse {
+            name: None,
+            x: 0,
+            y: 0,
             button: Button::Left,
             target: MouseTarget::Current,
             dx: 999,
@@ -811,6 +927,7 @@ mod tests {
 
         // Command with hit=None passes WAYTOK_X=0 and WAYTOK_Y=0.
         let cmd = Action::Command {
+            name: None,
             script: "test \"$WAYTOK_X:$WAYTOK_Y\" = 0:0".into(),
         };
         perform("wayland-0", None, &cmd, None, (0, 0), &stop).unwrap();

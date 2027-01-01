@@ -16,7 +16,7 @@ pub const fn default_wait_timeout() -> u64 {
 }
 
 pub const fn default_wait_interval() -> u64 {
-    250
+    33
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -28,6 +28,7 @@ fn is_zero_u64(v: &u64) -> bool {
 pub enum MouseTarget {
     #[default]
     Hit,
+    Point,
     Current,
 }
 
@@ -109,9 +110,15 @@ pub enum Trigger {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Action {
     Mouse {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         button: Button,
         #[serde(default)]
         target: MouseTarget,
+        #[serde(default)]
+        x: u32,
+        #[serde(default)]
+        y: u32,
         #[serde(default)]
         dx: i32,
         #[serde(default)]
@@ -120,18 +127,28 @@ pub enum Action {
         hold: u64,
     },
     Key {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         chord: String,
     },
     Text {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         text: String,
     },
     Wait {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         ms: u64,
     },
     Command {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         script: String,
     },
     IfDetected {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         trigger: Trigger,
         #[serde(default)]
         edge: bool,
@@ -141,6 +158,8 @@ pub enum Action {
         otherwise: Vec<Action>,
     },
     WaitUntil {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         trigger: Trigger,
         #[serde(default = "default_wait_timeout")]
         timeout: u64,
@@ -152,9 +171,15 @@ pub enum Action {
         on_timeout: Vec<Action>,
     },
     Repeat {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         times: u32,
         #[serde(default)]
         steps: Vec<Action>,
+    },
+    Restart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
 }
 
@@ -271,6 +296,22 @@ impl Trigger {
 }
 
 impl Action {
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Mouse { name, .. }
+            | Self::Key { name, .. }
+            | Self::Text { name, .. }
+            | Self::Wait { name, .. }
+            | Self::Command { name, .. }
+            | Self::IfDetected { name, .. }
+            | Self::WaitUntil { name, .. }
+            | Self::Repeat { name, .. }
+            | Self::Restart { name, .. } => {
+                name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            }
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.validate_depth(1)
     }
@@ -293,10 +334,11 @@ impl Action {
                 );
                 ensure!(*hold <= 10_000, "鼠标按住时长最长 10 秒");
             }
-            Self::Wait { ms } => ensure!(*ms <= 3600000, "单次等待最长一小时"),
-            Self::Command { script } => ensure!(!script.trim().is_empty(), "命令不能为空"),
-            Self::Text { text } => ensure!(!text.is_empty(), "输入文字不能为空"),
-            Self::Key { chord } => {
+            Self::Restart { .. } => (),
+            Self::Wait { ms, .. } => ensure!(*ms <= 3600000, "单次等待最长一小时"),
+            Self::Command { script, .. } => ensure!(!script.trim().is_empty(), "命令不能为空"),
+            Self::Text { text, .. } => ensure!(!text.is_empty(), "输入文字不能为空"),
+            Self::Key { chord, .. } => {
                 key_args(chord)?;
             }
             Self::IfDetected {
@@ -323,6 +365,7 @@ impl Action {
                 interval,
                 then,
                 on_timeout,
+                ..
             } => {
                 ensure!(
                     !matches!(trigger, Trigger::Always),
@@ -330,7 +373,7 @@ impl Action {
                 );
                 trigger.validate()?;
                 ensure!(*timeout <= 3600000, "等待超时最长一小时");
-                ensure!((50..=60000).contains(interval), "轮询间隔应为 50–60000 ms");
+                ensure!((16..=60000).contains(interval), "轮询间隔应为 16–60000 ms");
                 for child in then {
                     child.validate_depth(depth + 1)?;
                 }
@@ -338,7 +381,7 @@ impl Action {
                     child.validate_depth(depth + 1)?;
                 }
             }
-            Self::Repeat { times, steps } => {
+            Self::Repeat { times, steps, .. } => {
                 ensure!((1..=10000).contains(times), "重复次数应为 1–10000");
                 ensure!(!steps.is_empty(), "重复步骤不能为空");
                 for child in steps {
@@ -420,8 +463,8 @@ impl Task {
             "请填写任务名称"
         );
         ensure!(
-            (100..=3600000).contains(&self.interval) && self.delay <= 3600000,
-            "检查间隔应为 100–3600000 ms，启动等待最长一小时"
+            (16..=3600000).contains(&self.interval) && self.delay <= 3600000,
+            "检查间隔应为 16–3600000 ms，启动等待最长一小时"
         );
         ensure!(valid_display(&self.display), "请选择有效的 Wayland 会话");
         self.trigger.validate()?;
@@ -539,24 +582,31 @@ mod tests {
             display: "wayland-0".into(),
             trigger: Trigger::Always,
             actions: vec![Action::Repeat {
+                name: None,
                 times: 3,
                 steps: vec![Action::WaitUntil {
+                    name: None,
                     trigger: nested_trigger.clone(),
                     timeout: default_wait_timeout(),
                     interval: default_wait_interval(),
                     then: vec![Action::IfDetected {
+                        name: None,
                         trigger: Trigger::Point { x: 5, y: 5 },
                         edge: true,
                         then: vec![Action::Mouse {
+                            name: None,
+                            x: 0,
+                            y: 0,
                             button: Button::Left,
                             target: MouseTarget::Hit,
                             dx: 1,
                             dy: 2,
                             hold: 0,
                         }],
-                        otherwise: vec![Action::Wait { ms: 50 }],
+                        otherwise: vec![Action::Wait { name: None, ms: 50 }],
                     }],
                     on_timeout: vec![Action::Key {
+                        name: None,
                         chord: "Escape".into(),
                     }],
                 }],
@@ -581,9 +631,10 @@ mod tests {
         // Always trigger forbidden in IfDetected and WaitUntil
         assert!(
             Action::IfDetected {
+                name: None,
                 trigger: Trigger::Always,
                 edge: false,
-                then: vec![Action::Wait { ms: 10 }],
+                then: vec![Action::Wait { name: None, ms: 10 }],
                 otherwise: vec![],
             }
             .validate()
@@ -591,6 +642,7 @@ mod tests {
         );
         assert!(
             Action::WaitUntil {
+                name: None,
                 trigger: Trigger::Always,
                 timeout: 1000,
                 interval: 100,
@@ -603,6 +655,7 @@ mod tests {
         // Invalid WaitUntil interval / timeout
         assert!(
             Action::WaitUntil {
+                name: None,
                 trigger: Trigger::Point { x: 0, y: 0 },
                 timeout: 1000,
                 interval: 10,
@@ -615,14 +668,16 @@ mod tests {
         // Invalid Repeat
         assert!(
             Action::Repeat {
+                name: None,
                 times: 0,
-                steps: vec![Action::Wait { ms: 10 }],
+                steps: vec![Action::Wait { name: None, ms: 10 }],
             }
             .validate()
             .is_err()
         );
         assert!(
             Action::Repeat {
+                name: None,
                 times: 2,
                 steps: vec![],
             }
@@ -641,15 +696,17 @@ mod tests {
             .is_err()
         );
         // Depth 8 ok, depth 9 rejected
-        let mut ok_action = Action::Wait { ms: 10 };
+        let mut ok_action = Action::Wait { name: None, ms: 10 };
         for _ in 1..MAX_ACTION_DEPTH {
             ok_action = Action::Repeat {
+                name: None,
                 times: 1,
                 steps: vec![ok_action],
             };
         }
         ok_action.validate().unwrap();
         let too_deep = Action::Repeat {
+            name: None,
             times: 1,
             steps: vec![ok_action],
         };
@@ -669,6 +726,7 @@ mod tests {
                 dx,
                 dy,
                 hold,
+                ..
             } => {
                 assert_eq!(button, Button::Left);
                 assert_eq!(target, MouseTarget::Hit);
@@ -688,6 +746,9 @@ mod tests {
 
         // Current target with hold roundtrips and validates up to 10_000 ms.
         let in_place = Action::Mouse {
+            name: None,
+            x: 0,
+            y: 0,
             button: Button::Left,
             target: MouseTarget::Current,
             dx: 0,
@@ -703,6 +764,9 @@ mod tests {
 
         // Current target cannot use Button::Move.
         let invalid_move = Action::Mouse {
+            name: None,
+            x: 0,
+            y: 0,
             button: Button::Move,
             target: MouseTarget::Current,
             dx: 0,
@@ -714,6 +778,9 @@ mod tests {
 
         // Hit target can still use Button::Move.
         Action::Mouse {
+            name: None,
+            x: 0,
+            y: 0,
             button: Button::Move,
             target: MouseTarget::Hit,
             dx: 0,
@@ -725,6 +792,9 @@ mod tests {
 
         // Hold over 10s is rejected.
         let too_long_hold = Action::Mouse {
+            name: None,
+            x: 0,
+            y: 0,
             button: Button::Left,
             target: MouseTarget::Current,
             dx: 0,
@@ -775,11 +845,14 @@ mod tests {
             display: "gamescope-0".into(),
             trigger: Trigger::Always,
             actions: vec![Action::Repeat {
+                name: None,
                 times: 1,
                 steps: vec![Action::IfDetected {
+                    name: None,
                     trigger: Trigger::Point { x: 1, y: 1 },
                     edge: false,
                     then: vec![Action::Text {
+                        name: None,
                         text: "hello".into(),
                     }],
                     otherwise: vec![],

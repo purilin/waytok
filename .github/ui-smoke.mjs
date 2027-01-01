@@ -23,6 +23,9 @@ async function scenario() {
   let started = null
   let inspected = null
   const inspectCalls = []
+  let liveFrames = 0
+  let liveStops = 0
+  const bytes = Uint8Array.from(atob(canvas.toDataURL('image/jpeg').split(',')[1]), c => c.charCodeAt(0))
 
   window.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: 'main' } },
@@ -62,6 +65,20 @@ async function scenario() {
             palette: ['#3b7dd8', '#984061', '#146754'],
             thumbnail: canvas.toDataURL(),
           }
+        case 'live_frame': {
+          liveFrames++
+          const meta = new TextEncoder().encode(JSON.stringify({
+            width: 500, height: 400, targets: [], hits: [], note: '', elapsed_ms: 0,
+          }))
+          const data = new Uint8Array(4 + meta.length + bytes.length)
+          new DataView(data.buffer).setUint32(0, meta.length, true)
+          data.set(meta, 4)
+          data.set(bytes, 4 + meta.length)
+          return data.buffer
+        }
+        case 'live_stop':
+          liveStops++
+          return
         case 'inspect':
           inspected = args
           inspectCalls.push(args)
@@ -112,14 +129,14 @@ async function scenario() {
       if (result) return result
       await tick(30)
     }
-    throw new Error('timeout waiting for: ' + label)
+    throw new Error('timeout waiting for: ' + label + ' · ' + document.body.innerText.slice(-800))
   }
 
   async function click(matcher, root = document) {
     const btn = await waitFor(() => {
       const buttons = [...root.querySelectorAll('button')]
       return buttons.find((el) => {
-        if (el.matches(':disabled')) return false
+        if (el.matches(':disabled') || !el.getClientRects().length) return false
         const text = el.innerText.trim()
         return matcher instanceof RegExp ? matcher.test(text) : text === matcher
       })
@@ -156,7 +173,24 @@ async function scenario() {
   }
 
   // 1. Switch to template trigger in default ifDetected block -> crop 300x200 template in PreviewView
-  await click('图片模板')
+  await click('分屏视图', document.querySelector('.view-tabs'))
+  await waitFor(() => liveFrames >= 2 && document.querySelector('.shot-stage img')?.src.startsWith('blob:'), 'live stream')
+  if (document.querySelector('.scan-overlay') || document.querySelector('#editor fieldset').disabled) {
+    throw new Error('live stream locked the editor')
+  }
+  await click('定格')
+  await waitFor(() => liveStops && inspected?.reuseFrame, 'freeze stream')
+  await click('编辑流程', document.querySelector('.view-tabs'))
+  await click('画面选点', document.querySelector('#editor'))
+  const pointImg = await waitFor(() => document.querySelector('.shot-stage img'), 'mouse point')
+  await tick(280)
+  const rect = pointImg.getBoundingClientRect()
+  pointImg.dispatchEvent(new MouseEvent('click', {clientX: rect.left + rect.width * 0.3, clientY: rect.top + rect.height * 0.4}))
+  await click('编辑流程', document.querySelector('.view-tabs'))
+  await waitFor(() => document.querySelector('.notice')?.textContent.includes('已设置鼠标坐标'), 'mouse point confirmation')
+  await click('识别画面后点击', document.querySelector('.starter-strip'))
+  await click('确认', document.querySelector('dialog[open]'))
+  await click('图片模板', document.querySelector('#editor'))
   await click('框选模板')
   let img = await waitFor(() => document.querySelector('.shot-stage img'), 'preview image for crop')
   await dragOnImage(img, 0, 0, 0.6, 0.5, 42)
@@ -190,12 +224,23 @@ async function scenario() {
   // 3. Return to editor, switch trigger to color, add nested wait & repeat block, save
   await click('编辑流程', document.querySelector('.view-tabs'))
   await waitFor(() => document.querySelector('#editor'), 'editor form')
-  await click('颜色')
+  await click('颜色', document.querySelector('#editor'))
   const nestedBar = (await click('添加子步骤')).closest('.add-step-bar')
   await click('等待', nestedBar)
   const rootBar = (await click('添加步骤')).closest('.add-step-bar')
   await click('循环步骤块', rootBar)
+  const restartBar = (await click('添加步骤')).closest('.add-step-bar')
+  await click('从头开始', restartBar)
+  edit(document.querySelector('.step-name'), '寻找按钮')
+  document.querySelector('[title="保存为预制块"]').click()
+  const library = await waitFor(() => document.querySelector('dialog.block-library[open]'), 'block library')
+  edit(library.querySelector('input'), '识别动作')
+  await click('保存', library)
+  await click('插入', library)
   await click('保存')
+  if (tasks[0]?.actions?.[2]?.kind !== 'restart' || tasks[0]?.actions?.[3]?.name !== '寻找按钮') {
+    throw new Error('restart or reusable block missing')
+  }
   if (
     tasks[0]?.actions?.[0]?.trigger?.kind !== 'color' ||
     tasks[0]?.actions?.[0]?.trigger?.region?.width !== 300 ||
@@ -219,7 +264,12 @@ async function scenario() {
 
   // 5. Create new task on wayland-2, add mouse offsets, save, and run preview detection
   await click('新建任务')
-  edit(document.querySelector('.session select'), 'wayland-2')
+  await click('识别画面后点击', document.querySelector('.starter-strip'))
+  await click('颜色', document.querySelector('#editor'))
+  document.querySelector('.session [role="combobox"]').click()
+  const session = await waitFor(() => [...document.querySelectorAll('[role="option"]')].find(el => el.textContent.includes('wayland-2')), 'session menu')
+  session.click()
+  await tick()
   const subBar1 = (await click('添加子步骤')).closest('.add-step-bar')
   await click('等待', subBar1)
   const subBar2 = (await click('添加子步骤')).closest('.add-step-bar')

@@ -55,6 +55,9 @@ import {
 import { useSlidingIndicator } from './motion'
 import TriggerFields from './TriggerFields.vue'
 import StepList from './StepList.vue'
+import ContextMenu from './ContextMenu.vue'
+import SessionSelect from './SessionSelect.vue'
+import FlowMiniMap from './FlowMiniMap.vue'
 import PreviewView from './PreviewView.vue'
 import ThemeStudio from './ThemeStudio.vue'
 
@@ -66,10 +69,11 @@ const DELAY_PRESETS = [
 ]
 
 const INTERVAL_PRESETS = [
+  { ms: 16, label: '16ms' },
+  { ms: 33, label: '33ms' },
+  { ms: 100, label: '100ms' },
   { ms: 250, label: '250ms' },
   { ms: 500, label: '500ms' },
-  { ms: 1000, label: '1s' },
-  { ms: 5000, label: '5s' },
 ]
 
 const PRESET_ICONS = {
@@ -112,9 +116,11 @@ const isScrolled = ref(false)
 const navRef = ref(null)
 const viewTabsRef = ref(null)
 const selectedTriggerId = ref('')
-const previewMode = ref('detect')
+const taskMenu = ref(null)
+const renameId = ref('')
+const renameText = ref('')
+const stepListRef = ref(null)
 const previewFrame = ref(null)
-const pendingPreviewAction = ref(null)
 
 const {
   indicatorStyle: navIndicatorStyle,
@@ -245,14 +251,6 @@ watch(
   { deep: true },
 )
 
-watch(previewRef, (inst) => {
-  if (inst && pendingPreviewAction.value) {
-    const req = pendingPreviewAction.value
-    pendingPreviewAction.value = null
-    inst.captureForMode(req.mode)
-  }
-})
-
 watch(
   () => task.value.display,
   (next, prev) => {
@@ -271,7 +269,7 @@ watch(
     if (next === 'preview') isScrolled.value = false
     nextTick(() => syncViewTabs())
   },
-  { flush: 'post' },
+  { flush: 'pre' },
 )
 
 watch(
@@ -366,7 +364,72 @@ function load(item) {
 }
 
 async function select(item) {
-  if (!dirty.value || (await ask('放弃尚未保存的修改？'))) load(item)
+  if (item?.id === task.value.id) return true
+  if (dirty.value && !(await ask(`「${task.value.name}」有未保存的修改，放弃修改并切换任务？`))) return false
+  load(item)
+  return true
+}
+
+async function saveList(items) {
+  await invoke('save', { items, expected: list.value })
+  list.value = items
+}
+
+function beginRename(item) {
+  renameText.value = item.id === task.value.id ? task.value.name : item.name
+  renameId.value = item.id
+  nextTick(() => navRef.value?.querySelector('.rename-task')?.select())
+}
+
+function finishRename(item) {
+  if (renameId.value !== item.id) return
+  renameId.value = ''
+  const name = renameText.value.trim()
+  if (!name) return tell('任务名称不能为空')
+  guard(async () => {
+    await saveList(list.value.map(t => t.id === item.id ? { ...t, name } : t))
+    if (task.value.id === item.id) {
+      task.value.name = name
+      baseline.value = JSON.stringify({ ...JSON.parse(baseline.value), name })
+    }
+  })
+}
+
+function moveTask(item, delta) {
+  const items = [...list.value]
+  const index = items.indexOf(item)
+  items.splice(index, 1)
+  items.splice(index + delta, 0, item)
+  guard(() => saveList(items))
+}
+
+function taskContext(event, item, index) {
+  if (locked.value) return
+  const withTask = (fn) => async () => {
+    if (await select(item)) {
+      await nextTick()
+      fn()
+    }
+  }
+  taskMenu.value.open(event, [
+    { label: '重命名', action: () => beginRename(item) },
+    { label: '立即运行', disabled: state.value.running, action: withTask(() => commit(true)) },
+    { label: '复制任务', action: withTask(duplicate) },
+    { label: '上移', disabled: index === 0, action: () => moveTask(item, -1) },
+    { label: '下移', disabled: index === list.value.length - 1, action: () => moveTask(item, 1) },
+    { label: '删除任务', danger: true, disabled: state.value.running && (!started.value || started.value.id === item.id),
+      action: () => remove(item) },
+  ])
+}
+
+async function locateStep(path) {
+  if (state.value.running && started.value && !editingRun.value) {
+    const item = list.value.find(t => t.id === started.value.id)
+    if (!item || !(await select(item))) return
+  }
+  if (view.value === 'preview') view.value = 'editor'
+  await nextTick()
+  stepListRef.value?.locate(path)
 }
 
 async function createFromPreset(presetId) {
@@ -386,19 +449,20 @@ async function createFromPreset(presetId) {
 }
 
 function duplicate() {
-  task.value.id = crypto.randomUUID()
-  task.value.name += ' 副本'
+  const copy = normalizeTask(task.value)
+  copy.id = crypto.randomUUID()
+  copy.name = copy.name.slice(0, 57) + ' 副本'
+  load(copy)
+  baseline.value = ''
   tell('已复制为草稿')
 }
 
-async function remove() {
-  if (cannotDelete.value) return
-  if (!(await ask('删除「' + saved.value.name + '」和未保存的修改？'))) return
+async function remove(item = saved.value) {
+  if (!item || (state.value.running && (!started.value || started.value.id === item.id))) return
+  if (!(await ask('删除「' + item.name + '」和未保存的修改？'))) return
   await guard(async () => {
-    const items = list.value.filter((t) => t.id !== task.value.id)
-    await invoke('save', { items, expected: list.value })
-    list.value = items
-    load(items[0])
+    await saveList(list.value.filter(t => t.id !== item.id))
+    if (item.id === task.value.id) load(list.value[0])
   })
 }
 
@@ -416,7 +480,18 @@ async function guard(fn) {
 
 async function commit(run) {
   if (run && state.value.running) return
-  if (editor.value && !editor.value.reportValidity()) return
+  const invalid = [...(editor.value?.elements || [])].find(el => el.willValidate && !el.validity.valid)
+  if (invalid) {
+    if (view.value === 'preview') view.value = 'editor'
+    for (let el = invalid.parentElement; el; el = el.parentElement) {
+      if (el.tagName === 'DETAILS') el.open = true
+    }
+    await nextTick()
+    invalid.scrollIntoView({ block: 'center' })
+    invalid.focus({ preventScroll: true })
+    invalid.reportValidity()
+    return
+  }
   if (!task.value.name.trim() || !task.value.actions.length) {
     return tell('需要任务名称和至少一个步骤')
   }
@@ -435,12 +510,12 @@ async function commit(run) {
     const items = saved.value
       ? list.value.map((t) => (t.id === snapshot.id ? snapshot : t))
       : [snapshot, ...list.value]
-    await invoke('save', { items, expected: list.value })
-    list.value = items
+    await saveList(items)
     baseline.value = JSON.stringify(snapshot)
     if (run) {
+      await previewRef.value?.pauseLive()
       await invoke('start', { task: snapshot })
-      started.value = { id: snapshot.id, display: snapshot.display }
+      started.value = snapshot
       logClearOffset.value = 0
       state.value = {
         running: true,
@@ -476,18 +551,12 @@ function openPreviewForTrigger({ trigger: trigObj, mode = 'detect' }) {
   const entries = collectTriggers(task.value)
   const match = entries.find((entry) => entry.trigger === trigObj) || entries[0]
   if (match) selectedTriggerId.value = match.id
-  previewMode.value = mode
+  showPreview(mode)
+}
 
-  if (view.value === 'editor') {
-    pendingPreviewAction.value = { mode }
-    view.value = 'preview'
-  } else if (previewRef.value) {
-    nextTick(() => {
-      previewRef.value?.captureForMode(mode)
-    })
-  } else {
-    pendingPreviewAction.value = { mode }
-  }
+function showPreview(mode, step) {
+  if (view.value === 'editor') view.value = 'preview'
+  nextTick(() => previewRef.value?.captureForMode(mode, step))
 }
 
 function handlePaletteExtracted({ palette, imageEl }) {
@@ -567,10 +636,27 @@ function clearLogsView() {
 }
 
 let poll = 0
+const detectionRate = ref(null)
+let lastSample
+
 async function update() {
   const request = ++poll
   const status = await invoke('status')
-  if (request === poll) state.value = status
+  if (request !== poll) return
+  state.value = status
+  if (!status.running) {
+    lastSample = null
+    detectionRate.value = null
+    return
+  }
+  const now = performance.now()
+  const n = status.detections || 0
+  if (!lastSample || n < lastSample.n) {
+    lastSample = { n, now }
+  } else if (now - lastSample.now >= 1000) {
+    detectionRate.value = ((n - lastSample.n) * 1000 / (now - lastSample.now)).toFixed(1)
+    lastSample = { n, now }
+  }
 }
 
 async function stop() {
@@ -594,6 +680,7 @@ function isTypingTarget(el) {
 }
 
 function onKeydown(e) {
+  if (e.defaultPrevented || document.querySelector('dialog[open]')) return
   const mod = e.ctrlKey || e.metaKey
   if (mod && !e.altKey) {
     const key = e.key.toLowerCase()
@@ -630,7 +717,8 @@ function onKeydown(e) {
       themeOpen.value = false
       return
     }
-    if (state.value.running && !document.querySelector('dialog[open]')) {
+    if (view.value !== 'editor' && previewRef.value?.escape()) return
+    if (state.value.running) {
       stop()
     }
   }
@@ -679,7 +767,9 @@ onMounted(async () => {
     load(list.value[0])
     await update()
     ready.value = true
-    timer = setInterval(() => update().catch(tell), 400)
+    timer = setInterval(() => {
+      if (state.value.running && !document.hidden) update().catch(tell)
+    }, 100)
   } catch (err) {
     notice.value = String(err)
   }
@@ -770,12 +860,14 @@ onUnmounted(() => {
         aria-hidden="true"
       />
       <button
-        v-for="item in list"
+        v-for="(item, index) in list"
         :key="item.id"
         v-ripple
         :class="{ active: item.id === task.id }"
         :disabled="locked"
-        @click="select(item)"
+        @click="!renameId && select(item)"
+        @dblclick="beginRename(item)"
+        @contextmenu.prevent="taskContext($event, item, index)"
       >
         <span
           v-if="state.running && started?.id === item.id"
@@ -786,12 +878,19 @@ onUnmounted(() => {
         </span>
         <Layers v-else />
         <div>
-          <b>{{ item.name }}</b>
+          <input
+            v-if="renameId === item.id"
+            v-model="renameText" class="rename-task" aria-label="重命名任务" maxlength="60"
+            @click.stop @dblclick.stop @keydown.enter.stop.prevent="finishRename(item)"
+            @keydown.esc.stop.prevent="renameId = ''" @blur="finishRename(item)"
+          />
+          <b v-else>{{ item.id === task.id ? task.name : item.name }}</b>
           <small>{{ summarizeTaskTrigger(item) }} · {{ item.display }}</small>
         </div>
       </button>
       <small v-if="!list.length" class="empty">保存后，任务会出现在这里。</small>
     </nav>
+    <ContextMenu ref="taskMenu" />
 
     <div class="spacer"></div>
 
@@ -834,7 +933,7 @@ onUnmounted(() => {
         <span>运行记录</span>
         <span v-if="visibleLogs.length" class="log-count-pill mono">{{ visibleLogs.length }}</span>
       </button>
-      <small class="hint">Ctrl+S 保存 · Esc 停止</small>
+      <small class="hint" title="Ctrl+S 保存 · Ctrl+Enter 运行或停止 · Ctrl+Z / Y 撤销或重做 · Esc 退出选点或停止">Ctrl+S 保存 · Esc 停止</small>
     </div>
   </aside>
 
@@ -951,7 +1050,7 @@ onUnmounted(() => {
           class="icon"
           title="删除任务"
           :disabled="locked || cannotDelete"
-          @click="remove"
+          @click="remove()"
         >
           <Trash2 />
         </button>
@@ -997,22 +1096,18 @@ onUnmounted(() => {
           </small>
           {{ state.name }} · {{ state.phase }}
         </div>
-        <span class="mono">检查 {{ state.cycles }} · 执行 {{ state.fired }}</span>
+        <span v-if="state.detections" class="mono" title="包括等待触发块的每次检测">
+          检测 {{ state.detections }} 次{{ detectionRate ? ' · ' + detectionRate + ' Hz' : '' }}
+        </span>
+        <span class="mono">轮次 {{ state.cycles }} · 执行 {{ state.fired }}</span>
       </button>
     </Transition>
 
     <div class="session line wrap">
       <div class="session-select-group line">
-        <Monitor class="session-icon" />
         <b>目标会话</b>
-        <select required aria-label="目标会话" v-model="task.display" :disabled="locked">
-          <option v-if="!selected" :value="task.display">
-            {{ task.display || '选择会话' }} · 未连接
-          </option>
-          <option v-for="s in screens" :key="s.name" :value="s.name">
-            {{ s.name }}{{ s.current ? ' · 当前' : '' }}{{ s.online ? '' : ' · 离线' }}
-          </option>
-        </select>
+        <SessionSelect v-model="task.display" :screens="screens" :disabled="locked"
+          @refresh="refresh" @notice="tell" />
         <button
           v-ripple.center
           type="button"
@@ -1054,6 +1149,14 @@ onUnmounted(() => {
       <small v-else class="session-ok-badge line"><Check class="mini-icon" />就绪</small>
     </div>
 
+    <FlowMiniMap
+      :steps="state.running && started ? started.actions : task.actions"
+      :running="Boolean(state.running)"
+      :active-step="state.active_step || []"
+      :completed-steps="state.running ? state.completed_steps || [] : []"
+      @locate="locateStep"
+    />
+
     <!-- Starter Presets Strip for Brand-New Unsaved Drafts -->
     <Transition name="md-panel-fade">
       <div v-if="!saved && view !== 'preview'" class="starter-strip">
@@ -1083,7 +1186,7 @@ onUnmounted(() => {
     <div class="workspace-body" :class="`is-${view}`">
       <Transition :name="viewAxis">
         <form
-          v-if="view !== 'preview'"
+          v-show="view !== 'preview'"
           id="editor"
           ref="editor"
           class="workspace-form"
@@ -1127,9 +1230,11 @@ onUnmounted(() => {
                 <section class="pipeline-section">
                   <h2>
                     <span>1</span>执行步骤流
-                    <small>{{ view === 'split' ? '点击触发块联动右侧画布' : '条件检测、等待、循环与动作按站台顺序编排' }}</small>
+                    <small>{{ view === 'split' ? '点击触发块联动右侧画布' : '按顺序添加动作、条件和循环' }}</small>
                   </h2>
                   <StepList
+                    ref="stepListRef"
+                    @pick-mouse="showPreview('mouse', $event)"
                     :key="task.id"
                     v-model="task.actions"
                     :display="task.display"
@@ -1160,7 +1265,7 @@ onUnmounted(() => {
                     </div>
                     <ChevronRight class="rhythm-arrow mini-icon" />
                     <div class="rhythm-node">
-                      <small>间隔冷却</small>
+                      <small>检查间隔</small>
                       <b class="mono">{{ formatMsShort(task.interval) }}</b>
                     </div>
                     <ChevronRight class="rhythm-arrow mini-icon" />
@@ -1203,7 +1308,7 @@ onUnmounted(() => {
                       <input
                         type="number"
                         required
-                        min="100"
+                        min="16"
                         max="3600000"
                         class="mono"
                         v-model.number="task.interval"
@@ -1298,7 +1403,8 @@ onUnmounted(() => {
                     <span><kbd>Ctrl+S</kbd> 保存</span>
                     <span><kbd>Ctrl+↵</kbd> 运行/停止</span>
                     <span><kbd>Ctrl+Z</kbd> 撤销</span>
-                    <span><kbd>Esc</kbd> 停止</span>
+                    <span><kbd>Ctrl+Y</kbd> 重做</span>
+                    <span><kbd>Esc</kbd> 退出选点或停止</span>
                   </div>
                 </section>
               </div>
@@ -1310,7 +1416,7 @@ onUnmounted(() => {
       <!-- Live Preview Workspace (shared across preview & split without remounting) -->
       <Transition :name="viewAxis">
         <div
-          v-if="view !== 'editor'"
+          v-show="view !== 'editor'"
           :class="view === 'preview' ? 'workspace-preview' : 'split-preview-pane'"
         >
           <PreviewView
@@ -1319,7 +1425,8 @@ onUnmounted(() => {
             :task="task"
             :display="task.display"
             v-model:selected-trigger-id="selectedTriggerId"
-            :initial-mode="previewMode"
+            :active="view !== 'editor'"
+            :online="Boolean(selected?.online)"
             :busy="inspecting"
             :dynamic-from-preview="theme.dynamicFromPreview"
             :running="Boolean(state.running)"

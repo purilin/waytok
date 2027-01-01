@@ -60,14 +60,28 @@ fn preview_targets(
         .collect()
 }
 
-pub fn preview_image(
+#[derive(Serialize)]
+pub struct LiveFrameMeta {
+    pub width: u32,
+    pub height: u32,
+    #[serde(flatten)]
+    pub report: DetectReport,
+    pub targets: Vec<PreviewTarget>,
+}
+
+pub fn encode_preview_jpeg(img: &RgbImage, max_width: u32, quality: u8) -> Result<Vec<u8>> {
+    crate::jpeg::encode(img, max_width, quality)
+}
+
+pub fn detect_with_detector(
     img: &RgbImage,
-    trigger: Option<Trigger>,
+    detector: Option<&Detector>,
     offsets: &[MouseOffset],
-) -> Result<Preview> {
+    stop: &AtomicBool,
+) -> Result<LiveFrameMeta> {
     let (width, height) = img.dimensions();
-    let report = match trigger {
-        Some(t) => Detector::new(&t)?.detect(img)?,
+    let report = match detector {
+        Some(d) => d.detect_cancellable(img, stop)?,
         None => DetectReport {
             hit: None,
             best: None,
@@ -77,6 +91,26 @@ pub fn preview_image(
             note: String::new(),
         },
     };
+    Ok(LiveFrameMeta {
+        width,
+        height,
+        targets: preview_targets(report.hit, (width, height), offsets),
+        report,
+    })
+}
+
+pub fn preview_image(
+    img: &RgbImage,
+    trigger: Option<Trigger>,
+    offsets: &[MouseOffset],
+) -> Result<Preview> {
+    let detector = trigger.as_ref().map(Detector::new).transpose()?;
+    let LiveFrameMeta {
+        width,
+        height,
+        report,
+        targets,
+    } = detect_with_detector(img, detector.as_ref(), offsets, &AtomicBool::new(false))?;
     let mut bytes = Cursor::new(Vec::new());
     img.write_to(&mut bytes, image::ImageFormat::Png)?;
     let palette = extract_palette(img, 5);
@@ -93,7 +127,7 @@ pub fn preview_image(
         region: report.region,
         elapsed_ms: report.elapsed_ms,
         note: report.note,
-        targets: preview_targets(report.hit, (width, height), offsets),
+        targets,
         palette,
     })
 }
@@ -118,7 +152,10 @@ pub struct Status {
     pub name: String,
     pub phase: String,
     pub cycles: u64,
+    pub detections: u64,
     pub fired: u64,
+    pub active_step: Vec<usize>,
+    pub completed_steps: Vec<Vec<usize>>,
     pub logs: VecDeque<String>,
 }
 
@@ -199,20 +236,28 @@ struct ExecCtx<'a> {
     display: &'a str,
     session: &'a desktop::SessionGuard,
     mouse: Option<&'a Mouse>,
+    capturer: Option<desktop::LiveCapturer>,
     detectors: &'a HashMap<Vec<usize>, Detector>,
     edge_state: HashMap<Vec<usize>, bool>,
     stop: &'a AtomicBool,
 }
 
 impl ExecCtx<'_> {
+    fn capture(&mut self) -> Result<RgbImage> {
+        self.session.verify()?;
+        if self.capturer.is_none() {
+            self.capturer = Some(desktop::LiveCapturer::open(self.display, self.stop)?);
+        }
+        self.capturer.as_mut().unwrap().capture(self.stop)
+    }
+
     fn ensure_frame<'f>(
-        &self,
+        &mut self,
         current_frame: &'f mut Option<RgbImage>,
         frame_size: &mut Option<(u32, u32)>,
     ) -> Result<&'f RgbImage> {
         if current_frame.is_none() {
-            self.session.verify()?;
-            let frame = desktop::capture_cancellable(self.display, self.stop)?;
+            let frame = self.capture()?;
             *frame_size = Some(frame.dimensions());
             *current_frame = Some(frame);
         }
@@ -220,7 +265,7 @@ impl ExecCtx<'_> {
     }
 
     fn ensure_frame_size(
-        &self,
+        &mut self,
         current_frame: &mut Option<RgbImage>,
         frame_size: &mut Option<(u32, u32)>,
     ) -> Result<(u32, u32)> {
@@ -231,9 +276,27 @@ impl ExecCtx<'_> {
         }
     }
 
+    fn detect(
+        &mut self,
+        detector: &Detector,
+        current_frame: &mut Option<RgbImage>,
+        frame_size: &mut Option<(u32, u32)>,
+    ) -> Result<Option<Hit>> {
+        let frame = self.ensure_frame(current_frame, frame_size)?;
+        let hit = detector.find_cancellable(frame, self.stop)?;
+        self.runner.state.lock().unwrap().detections += 1;
+        Ok(hit)
+    }
+
     fn set_phase(&self, phase: impl Into<String>) {
         self.runner.state.lock().unwrap().phase = phase.into();
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum Flow {
+    Continue,
+    Restart,
 }
 
 fn execute_steps(
@@ -244,19 +307,29 @@ fn execute_steps(
     frame_size: &mut Option<(u32, u32)>,
     active_hit: &mut Option<Hit>,
     did_act: &mut bool,
-) -> Result<()> {
+) -> Result<Flow> {
     let total = actions.len();
     for (i, a) in actions.iter().enumerate() {
         check(ctx.stop)?;
         let step = i + 1;
         path.push(i);
+        ctx.runner
+            .state
+            .lock()
+            .unwrap()
+            .active_step
+            .clone_from(path);
         let result = match a {
+            Action::Restart { .. } => Ok(Flow::Restart),
             Action::Mouse { .. }
             | Action::Key { .. }
             | Action::Text { .. }
             | Action::Wait { .. }
             | Action::Command { .. } => {
-                ctx.set_phase(format!("执行动作 {step} / {total}"));
+                ctx.set_phase(format!(
+                    "{} {step} / {total}",
+                    a.name().unwrap_or("执行动作")
+                ));
                 ctx.session.verify()?;
                 let needs_frame_size = matches!(
                     a,
@@ -264,7 +337,14 @@ fn execute_steps(
                         target: MouseTarget::Hit,
                         ..
                     }
-                ) && active_hit.is_some();
+                ) && active_hit.is_some()
+                    || matches!(
+                        a,
+                        Action::Mouse {
+                            target: MouseTarget::Point,
+                            ..
+                        }
+                    );
                 let size = if needs_frame_size {
                     ctx.ensure_frame_size(current_frame, frame_size)?
                 } else {
@@ -274,20 +354,18 @@ fn execute_steps(
                     .with_context(|| format!("第 {step} 步"))?;
                 *did_act = true;
                 *current_frame = None;
-                Ok(())
+                Ok(Flow::Continue)
             }
             Action::IfDetected {
                 trigger,
                 edge,
                 then,
                 otherwise,
+                ..
             } => {
                 ctx.set_phase(format!("条件检测 · 第 {step} 步"));
                 let detector = &ctx.detectors[path.as_slice()];
-                let hit = {
-                    let frame = ctx.ensure_frame(current_frame, frame_size)?;
-                    detector.find_cancellable(frame, ctx.stop)?
-                };
+                let hit = ctx.detect(detector, current_frame, frame_size)?;
                 check(ctx.stop)?;
                 let was_visible = ctx
                     .edge_state
@@ -311,7 +389,7 @@ fn execute_steps(
                     );
                     path.pop();
                     r
-                } else if !otherwise.is_empty() {
+                } else if hit.is_none() && !otherwise.is_empty() {
                     path.push(1);
                     let r = execute_steps(
                         ctx,
@@ -325,7 +403,7 @@ fn execute_steps(
                     path.pop();
                     r
                 } else {
-                    Ok(())
+                    Ok(Flow::Continue)
                 }
             }
             Action::WaitUntil {
@@ -335,15 +413,14 @@ fn execute_steps(
                 on_timeout,
                 ..
             } => {
-                let deadline = Instant::now() + Duration::from_millis(*timeout);
+                let deadline =
+                    (*timeout > 0).then(|| Instant::now() + Duration::from_millis(*timeout));
                 let detector = &ctx.detectors[path.as_slice()];
                 loop {
                     check(ctx.stop)?;
+                    let tick = Instant::now();
                     ctx.set_phase(format!("等待目标出现 · 第 {step} 步"));
-                    let hit = {
-                        let frame = ctx.ensure_frame(current_frame, frame_size)?;
-                        detector.find_cancellable(frame, ctx.stop)?
-                    };
+                    let hit = ctx.detect(detector, current_frame, frame_size)?;
                     check(ctx.stop)?;
                     if let Some(h) = hit {
                         *active_hit = Some(h);
@@ -360,7 +437,7 @@ fn execute_steps(
                         path.pop();
                         break r;
                     }
-                    if Instant::now() >= deadline {
+                    if deadline.is_some_and(|end| Instant::now() >= end) {
                         if !on_timeout.is_empty() {
                             path.push(1);
                             let r = execute_steps(
@@ -375,15 +452,20 @@ fn execute_steps(
                             path.pop();
                             break r;
                         }
-                        break Ok(());
+                        break Ok(Flow::Continue);
                     }
                     *current_frame = None;
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    wait((*interval).min(left.as_millis() as u64), ctx.stop)?;
+                    let left = deadline.map_or(Duration::from_millis(*interval), |end| {
+                        end.saturating_duration_since(Instant::now())
+                    });
+                    wait(
+                        remaining(*interval, tick).min(left.as_millis() as u64),
+                        ctx.stop,
+                    )?;
                 }
             }
-            Action::Repeat { times, steps } => {
-                let mut r = Ok(());
+            Action::Repeat { times, steps, .. } => {
+                let mut r = Ok(Flow::Continue);
                 for iter in 1..=*times {
                     check(ctx.stop)?;
                     ctx.set_phase(format!("重复执行 {iter} / {times}"));
@@ -398,17 +480,31 @@ fn execute_steps(
                         did_act,
                     );
                     path.pop();
-                    if r.is_err() {
+                    if !matches!(r, Ok(Flow::Continue)) {
                         break;
                     }
                 }
                 r
             }
         };
-        path.pop();
-        result?;
+        let flow = result?;
+        {
+            let mut state = ctx.runner.state.lock().unwrap();
+            if !state.completed_steps.contains(path) {
+                state.completed_steps.push(path.clone());
+            }
+            path.pop();
+            state.active_step.clone_from(path);
+        }
+        if flow == Flow::Restart {
+            return Ok(flow);
+        }
     }
-    Ok(())
+    Ok(Flow::Continue)
+}
+
+fn remaining(interval: u64, tick: Instant) -> u64 {
+    interval.saturating_sub(tick.elapsed().as_millis() as u64)
 }
 
 impl Runner {
@@ -448,6 +544,7 @@ impl Runner {
                     Err(_) => "运行异常，请检查 ONNX Runtime 和模型".to_string(),
                 }
             };
+            s.active_step.clear();
             s.phase = message.clone();
             s.log(message);
             s.running = false;
@@ -473,33 +570,63 @@ impl Runner {
             display: &t.display,
             session: &session,
             mouse: mouse.as_ref(),
+            capturer: None,
             detectors: &detectors,
             edge_state: HashMap::new(),
             stop,
         };
 
-        if matches!(t.trigger, Trigger::Always) {
-            loop {
-                check(stop)?;
+        let top_detector = detectors.get(&Vec::new());
+        let edge = t.edge && !matches!(t.trigger, Trigger::Point { .. });
+        let mut visible = false;
+        loop {
+            let tick = Instant::now();
+            check(stop)?;
+            let mut current_frame = None;
+            let mut frame_size = None;
+            let mut active_hit = None;
+            if let Some(detector) = top_detector {
+                ctx.set_phase("检测中");
+                active_hit = ctx.detect(detector, &mut current_frame, &mut frame_size)?;
+                let fire = active_hit.is_some() && (!edge || !visible);
+                visible = active_hit.is_some();
+                if !fire {
+                    {
+                        let mut state = self.state.lock().unwrap();
+                        state.cycles += 1;
+                        state.phase = if visible {
+                            "等待目标消失"
+                        } else {
+                            "等待下次检查"
+                        }
+                        .into();
+                    }
+                    wait(remaining(t.interval, tick), stop)?;
+                    continue;
+                }
+            } else {
                 session.verify()?;
-                let mut current_frame = None;
-                let mut frame_size = None;
-                let mut active_hit: Option<Hit> = None;
-                let mut did_act = false;
-                let mut path = Vec::new();
-                execute_steps(
-                    &mut ctx,
-                    &t.actions,
-                    &mut path,
-                    &mut current_frame,
-                    &mut frame_size,
-                    &mut active_hit,
-                    &mut did_act,
-                )?;
-                let done = {
-                    let mut s = self.state.lock().unwrap();
-                    s.cycles += 1;
-                    if did_act {
+            }
+            self.state.lock().unwrap().completed_steps.clear();
+            let mut did_act = false;
+            let flow = execute_steps(
+                &mut ctx,
+                &t.actions,
+                &mut Vec::new(),
+                &mut current_frame,
+                &mut frame_size,
+                &mut active_hit,
+                &mut did_act,
+            )?;
+            {
+                let mut s = self.state.lock().unwrap();
+                s.cycles += 1;
+                if flow == Flow::Restart {
+                    s.phase = "从头开始".into();
+                    // Re-enter the root trigger even if the previous hit is still visible.
+                    visible = false;
+                } else {
+                    if did_act || top_detector.is_some() {
                         s.fired += 1;
                         let n = s.fired;
                         if let Some(h) = active_hit {
@@ -507,75 +634,29 @@ impl Runner {
                         } else {
                             s.log(format!("第 {n} 次 · 执行完成"));
                         }
-                        t.count > 0 && n == t.count as u64
+                        if t.count > 0 && n == t.count as u64 {
+                            return Ok(());
+                        }
+                    }
+                    s.phase = if visible && edge {
+                        "等待目标消失"
                     } else {
-                        false
+                        "等待下次检查"
                     }
-                };
-                if done {
-                    return Ok(());
-                }
-                self.state.lock().unwrap().phase = "等待下次检查".into();
-                wait(t.interval, stop)?;
-            }
-        }
-
-        let top_detector = &detectors[&vec![]];
-        let mut visible = false;
-        loop {
-            check(stop)?;
-            self.state.lock().unwrap().phase = "检测中".into();
-            session.verify()?;
-            let frame = desktop::capture_cancellable(&t.display, stop)?;
-            let hit = top_detector.find_cancellable(&frame, stop)?;
-            check(stop)?;
-            let fire = hit.is_some()
-                && (!t.edge || !visible || matches!(t.trigger, Trigger::Point { .. }));
-            visible = hit.is_some();
-            self.state.lock().unwrap().cycles += 1;
-            if let Some(hit) = hit.filter(|_| fire) {
-                let dims = frame.dimensions();
-                for a in &t.actions {
-                    if let Action::Mouse {
-                        target: MouseTarget::Hit,
-                        dx,
-                        dy,
-                        ..
-                    } = a
-                    {
-                        desktop::target(hit, *dx, *dy, dims)?;
-                    }
-                }
-                let mut current_frame = Some(frame);
-                let mut frame_size = Some(dims);
-                let mut active_hit = Some(hit);
-                let mut did_act = false;
-                let mut path = Vec::new();
-                execute_steps(
-                    &mut ctx,
-                    &t.actions,
-                    &mut path,
-                    &mut current_frame,
-                    &mut frame_size,
-                    &mut active_hit,
-                    &mut did_act,
-                )?;
-                let mut s = self.state.lock().unwrap();
-                s.fired += 1;
-                let n = s.fired;
-                s.log(format!("第 {n} 次 · 命中 ({}, {})", hit.x, hit.y));
-                if t.count > 0 && n == t.count as u64 {
-                    return Ok(());
+                    .into();
                 }
             }
-            self.state.lock().unwrap().phase =
-                if visible && t.edge && !matches!(t.trigger, Trigger::Point { .. }) {
-                    "等待目标消失"
+            // Poll on a start-to-start cadence. Preserve the configured cooldown after actions.
+            wait(
+                if flow == Flow::Restart {
+                    remaining(16, tick)
+                } else if did_act {
+                    t.interval
                 } else {
-                    "等待下次检查"
-                }
-                .into();
-            wait(t.interval, stop)?
+                    remaining(t.interval, tick)
+                },
+                stop,
+            )?;
         }
     }
 }
@@ -585,6 +666,63 @@ mod tests {
     use super::*;
     use crate::model::{Button, default_wait_interval, default_wait_timeout};
     use image::Rgb;
+
+    #[test]
+    fn restart_escapes_every_branch_and_skips_following_actions() {
+        use std::{fs, os::unix::net::UnixListener};
+        let dir = std::env::temp_dir().join(format!("waytok-restart-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let display = "wayland-test";
+        let _socket = UnixListener::bind(dir.join(display)).unwrap();
+        let session = desktop::SessionGuard::at(&dir, display).unwrap();
+        let task: Task = serde_json::from_str(
+            r##"{
+          "id":"test", "name":"test", "display":"wayland-test", "delay":0,
+          "interval":16, "edge":false, "count":1,
+          "actions":[
+            {"kind":"repeat", "times":4,"steps":[
+              {"kind":"ifDetected","trigger":{"kind":"color","hex":"#000000","tolerance":0},
+               "then":[{"kind":"waitUntil", "trigger":{"kind":"point","x":0,"y":0},
+                 "then":[{"kind":"restart","name":"retry"}]}]},
+              {"kind":"wait","ms":0}]},
+            {"kind":"wait","ms":0}]
+        }"##,
+        )
+        .unwrap();
+        task.validate().unwrap();
+        let detectors = compile_detectors(&task).unwrap();
+        let runner = Runner::default();
+        let mut ctx = ExecCtx {
+            runner: &runner,
+            display,
+            session: &session,
+            mouse: None,
+            capturer: None,
+            detectors: &detectors,
+            edge_state: HashMap::new(),
+            stop: &runner.cancel,
+        };
+        let mut path = vec![];
+        let mut did_act = false;
+        let flow = execute_steps(
+            &mut ctx,
+            &task.actions,
+            &mut path,
+            &mut Some(RgbImage::new(1, 1)),
+            &mut None,
+            &mut None,
+            &mut did_act,
+        )
+        .unwrap();
+        assert_eq!(flow, Flow::Restart);
+        assert!(!did_act && path.is_empty());
+        let status = runner.status();
+        assert!(status.active_step.is_empty());
+        assert_eq!(status.detections, 2);
+        assert_eq!(status.completed_steps[0], [0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(status.completed_steps.len(), 4);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn preview_keeps_step_numbers_and_reports_invalid_offsets() {
@@ -638,12 +776,15 @@ mod tests {
             display: "wayland-0".into(),
             trigger: Trigger::Always,
             actions: vec![Action::Repeat {
+                name: None,
                 times: 2,
                 steps: vec![Action::WaitUntil {
+                    name: None,
                     trigger: Trigger::Point { x: 1, y: 2 },
                     timeout: default_wait_timeout(),
                     interval: default_wait_interval(),
                     then: vec![Action::IfDetected {
+                        name: None,
                         trigger: Trigger::Color {
                             hex: "#112233".into(),
                             tolerance: 5,
@@ -651,6 +792,9 @@ mod tests {
                         },
                         edge: false,
                         then: vec![Action::Mouse {
+                            name: None,
+                            x: 0,
+                            y: 0,
                             button: Button::Left,
                             target: MouseTarget::Hit,
                             dx: 0,
@@ -660,6 +804,7 @@ mod tests {
                         otherwise: vec![],
                     }],
                     on_timeout: vec![Action::IfDetected {
+                        name: None,
                         trigger: Trigger::Point { x: 3, y: 4 },
                         edge: true,
                         then: vec![],
