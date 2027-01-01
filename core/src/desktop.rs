@@ -1,5 +1,5 @@
 use crate::{
-    model::{Action, Button, key_args},
+    model::{Action, Button, key_args, valid_display as valid},
     vision::Hit,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -7,8 +7,12 @@ use image::RgbImage;
 use serde::Serialize;
 use std::{
     env, fs,
-    os::unix::{fs::FileTypeExt, net::UnixStream, process::CommandExt},
-    path::PathBuf,
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+        net::UnixStream,
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -37,33 +41,110 @@ fn runtime() -> Result<PathBuf> {
         .context("缺少 XDG_RUNTIME_DIR")?
         .into())
 }
-fn valid(s: &str) -> bool {
-    s.starts_with("wayland-") && !s.contains('/') && !s.ends_with(".lock")
+fn open_socket(path: &Path) -> Result<fs::File> {
+    let socket = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)?;
+    ensure!(
+        socket.metadata()?.file_type().is_socket(),
+        "无效的会话套接字"
+    );
+    Ok(socket)
+}
+
+fn connect(socket: &fs::File) -> Result<Connection> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // Connect to the checked inode even if the directory entry is replaced.
+    let path = format!("/proc/self/fd/{}", socket.as_raw_fd());
+    // A zeroed sockaddr_un has a NUL-terminated, empty path.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as _;
+    for (dst, byte) in addr.sun_path.iter_mut().zip(path.bytes()) {
+        *dst = byte as _;
+    }
+    // Linux returns EAGAIN immediately if the compositor's accept queue is full.
+    let flags = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+    let fd = unsafe { libc::socket(libc::AF_UNIX, flags, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // Take ownership of the new socket before connect so errors close it too.
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    let len = std::mem::size_of_val(&addr) as libc::socklen_t;
+    if unsafe { libc::connect(fd, (&raw const addr).cast(), len) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(Connection::from_socket(stream)?)
+}
+
+/// Hold the original inode through delays and exclude other Waytok runners
+/// targeting this display. Read-only previews do not take the lock.
+pub(crate) struct SessionGuard {
+    socket: PathBuf,
+    original: fs::File,
+    _lock: fs::File,
+}
+impl SessionGuard {
+    pub fn acquire(display: &str) -> Result<Self> {
+        Self::at(&runtime()?, display)
+    }
+    fn at(dir: &Path, display: &str) -> Result<Self> {
+        ensure!(valid(display), "会话名称无效");
+        let socket = dir.join(display);
+        let original = open_socket(&socket).with_context(|| format!("找不到会话 {display}"))?;
+        let lock = fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dir.join(format!("waytok-{display}.lock")))?;
+        lock.try_lock()
+            .with_context(|| format!("{display} 已有 Waytok 任务在运行"))?;
+        Ok(Self {
+            socket,
+            original,
+            _lock: lock,
+        })
+    }
+    pub fn verify(&self) -> Result<()> {
+        let old = self.original.metadata()?;
+        let now = fs::symlink_metadata(&self.socket).context("目标会话已断开")?;
+        ensure!(
+            (old.dev(), old.ino()) == (now.dev(), now.ino()),
+            "目标会话已更换，请检查后重新运行"
+        );
+        Ok(())
+    }
 }
 pub fn displays() -> Result<Vec<Display>> {
-    let current = env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
+    let dir = runtime()?;
+    let current = dir.join(env::var_os("WAYLAND_DISPLAY").unwrap_or_else(|| "wayland-0".into()));
     let mut list = vec![];
-    for e in fs::read_dir(runtime()?)?.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if !valid(&name) || !e.file_type()?.is_socket() {
+    for e in fs::read_dir(&dir)?.flatten() {
+        let Ok(name) = e.file_name().into_string() else {
+            continue;
+        };
+        if !valid(&name) {
             continue;
         }
-        let result = command(&name, "timeout")
-            .args(["2", "wayland-info"])
-            .output()
-            .context("无法运行 timeout wayland-info")?;
-        let globals = String::from_utf8_lossy(&result.stdout);
+        let Ok(socket) = open_socket(&e.path()) else {
+            continue;
+        };
+        let result = connect(&socket).and_then(|c| Registry::read(&c, &AtomicBool::new(false)));
+        let online = result.is_ok();
+        let globals = result.map(|(globals, _, _)| globals).unwrap_or_default();
         list.push(Display {
-            current: name == current,
+            current: e.path() == current,
             name,
-            online: result.status.success(),
-            mouse: globals.contains("zwlr_virtual_pointer_manager_v1"),
-            keyboard: globals.contains("zwp_virtual_keyboard_manager_v1"),
-            capture: globals.contains("zwlr_screencopy_manager_v1")
-                || globals.contains("ext_image_copy_capture_manager_v1"),
+            online,
+            mouse: globals.mouse.is_some(),
+            keyboard: globals.keyboard,
+            capture: globals.capture,
         });
     }
-    list.sort_by_key(|d| (!d.current, d.name.clone()));
+    list.sort_by(|a, b| (!a.online, !a.current, &a.name).cmp(&(!b.online, !b.current, &b.name)));
     Ok(list)
 }
 fn command(display: &str, bin: &str) -> Command {
@@ -74,24 +155,67 @@ fn command(display: &str, bin: &str) -> Command {
     cmd
 }
 pub fn capture(display: &str) -> Result<RgbImage> {
+    capture_cancellable(display, &AtomicBool::new(false))
+}
+
+pub(crate) fn capture_cancellable(display: &str, stop: &AtomicBool) -> Result<RgbImage> {
+    check(stop)?;
     ensure!(
         valid(display)
             && fs::symlink_metadata(runtime()?.join(display))
                 .is_ok_and(|m| m.file_type().is_socket()),
         "找不到会话 {display}"
     );
-    let out = command(display, "timeout")
-        .args(["5", "grim", "-s", "1", "-t", "ppm", "-"])
-        .output()
-        .context("需要 coreutils 和 grim")?;
-    ensure!(
-        out.status.success(),
-        "截图失败，请检查会话及截图协议。{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(image::load_from_memory_with_format(&out.stdout, image::ImageFormat::Pnm)?.into_rgb8())
+    let mut cmd = command(display, "grim");
+    cmd.args(["-s", "1", "-t", "ppm", "-"]);
+    let bytes = read_frame(cmd, stop)?;
+    check(stop)?;
+    Ok(image::load_from_memory_with_format(&bytes, image::ImageFormat::Pnm)?.into_rgb8())
 }
-struct Registry(Option<u32>);
+
+fn read_frame(mut cmd: Command, stop: &AtomicBool) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .context("无法启动 grim")?;
+    let mut pipe = child.stdout.take().unwrap();
+    // Drain the PPM stream while polling the child so a full pipe cannot block grim.
+    thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        wait_child(
+            &mut child,
+            stop,
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+        .context("截图失败，请检查会话及截图协议")?;
+        Ok(reader.join().unwrap()?)
+    })
+}
+#[derive(Default)]
+struct Registry {
+    mouse: Option<u32>,
+    keyboard: bool,
+    capture: bool,
+}
+impl Registry {
+    fn read(
+        connection: &Connection,
+        stop: &AtomicBool,
+    ) -> Result<(Self, wl_registry::WlRegistry, QueueHandle<Self>)> {
+        let mut queue = connection.new_event_queue::<Self>();
+        let qh = queue.handle();
+        let reg = connection.display().get_registry(&qh, ());
+        let mut globals = Self::default();
+        sync(connection, stop)?;
+        queue.dispatch_pending(&mut globals)?;
+        Ok((globals, reg, qh))
+    }
+}
 
 struct SyncDone(bool);
 use wayland_client::protocol::wl_callback::{self, WlCallback};
@@ -162,9 +286,15 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Registry {
         if let wl_registry::Event::Global {
             name, interface, ..
         } = e
-            && interface == "zwlr_virtual_pointer_manager_v1"
         {
-            s.0 = Some(name);
+            match interface.as_str() {
+                "zwlr_virtual_pointer_manager_v1" => s.mouse = Some(name),
+                "zwp_virtual_keyboard_manager_v1" => s.keyboard = true,
+                "zwlr_screencopy_manager_v1" | "ext_image_copy_capture_manager_v1" => {
+                    s.capture = true
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -178,14 +308,9 @@ pub struct Mouse {
 impl Mouse {
     pub fn open(display: &str, stop: &AtomicBool) -> Result<Self> {
         ensure!(valid(display), "会话名称无效");
-        let connection = Connection::from_socket(UnixStream::connect(runtime()?.join(display))?)?;
-        let mut queue = connection.new_event_queue::<Registry>();
-        let qh = queue.handle();
-        let reg = connection.display().get_registry(&qh, ());
-        let mut globals = Registry(None);
-        sync(&connection, stop)?;
-        queue.dispatch_pending(&mut globals)?;
-        let manager: Manager = reg.bind(globals.0.context("此会话不支持虚拟鼠标")?, 1, &qh, ());
+        let connection = connect(&open_socket(&runtime()?.join(display))?)?;
+        let (globals, reg, qh) = Registry::read(&connection, stop)?;
+        let manager: Manager = reg.bind(globals.mouse.context("此会话不支持虚拟鼠标")?, 1, &qh, ());
         let pointer = manager.create_virtual_pointer(None, &qh, ());
         sync(&connection, stop)?;
         Ok(Self {
@@ -257,22 +382,26 @@ fn run(mut cmd: Command, stop: &AtomicBool) -> Result<()> {
         .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("无法启动 {:?}", cmd.get_program()))?;
+    wait_child(&mut child, stop, None).with_context(|| format!("{:?} 执行失败", cmd.get_program()))
+}
+fn wait_child(
+    child: &mut std::process::Child,
+    stop: &AtomicBool,
+    deadline: Option<Instant>,
+) -> Result<()> {
     loop {
         if let Some(status) = child.try_wait()? {
-            ensure!(
-                status.success(),
-                "{:?} 执行失败 {status}",
-                cmd.get_program()
-            );
+            ensure!(status.success(), "{status}");
             return Ok(());
         }
-        if stop.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) || deadline.is_some_and(|end| Instant::now() >= end) {
             // Child started in a new process group and hasn't been reaped.
             unsafe {
                 libc::kill(-(child.id() as i32), libc::SIGKILL);
             }
             child.wait()?;
-            bail!("已停止")
+            check(stop)?;
+            bail!("截图超时")
         }
         thread::sleep(Duration::from_millis(20))
     }
@@ -348,6 +477,27 @@ pub fn save_frame(display: &str, path: &str) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn session_lock_and_socket_replacement() {
+        use std::os::unix::net::UnixListener;
+        let dir = env::temp_dir().join(format!("waytok-session-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("wayland-1");
+        let first = UnixListener::bind(&path).unwrap();
+        let guard = SessionGuard::at(&dir, "wayland-1").unwrap();
+        guard.verify().unwrap();
+        assert!(SessionGuard::at(&dir, "wayland-1").is_err());
+        drop(first);
+        fs::remove_file(&path).unwrap();
+        let _second = UnixListener::bind(&path).unwrap();
+        assert!(guard.verify().is_err());
+        drop(guard);
+        SessionGuard::at(&dir, "wayland-1")
+            .unwrap()
+            .verify()
+            .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn unresponsive_compositor_is_cancellable() {
         let (client, _silent_server) = UnixStream::pair().unwrap();
         let connection = Connection::from_socket(client).unwrap();
@@ -377,6 +527,21 @@ mod tests {
         assert_eq!(target(hit, 1, -1, (4, 4)).unwrap(), (1, 2));
     }
     #[test]
+    fn stops_blocked_capture() {
+        let stop = AtomicBool::new(false);
+        let start = Instant::now();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(50));
+                stop.store(true, Ordering::Release)
+            });
+            let mut c = command("wayland-test", "sh");
+            c.args(["-c", "printf test; sleep 5"]);
+            assert!(format!("{:#}", read_frame(c, &stop).unwrap_err()).contains("已停止"));
+            assert!(start.elapsed() < Duration::from_secs(2));
+        });
+    }
+    #[test]
     fn stops_running_process() {
         let stop = AtomicBool::new(false);
         thread::scope(|scope| {
@@ -393,7 +558,9 @@ mod tests {
     fn key_sequence() {
         assert_eq!(
             key_args("Ctrl+Shift+a").unwrap(),
-            ["-M", "ctrl", "-M", "shift", "-k", "a"]
+            [
+                "-M", "ctrl", "-M", "shift", "-k", "a", "-m", "shift", "-m", "ctrl"
+            ]
         );
         assert!(key_args("alt+").is_err());
         assert!(!valid("wayland-../bad"));

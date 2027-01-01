@@ -1,8 +1,8 @@
 use signal_hook::{
-    consts::{SIGINT, SIGTERM, SIGUSR1},
+    consts::{SIGINT, SIGTERM, SIGUSR1, SIGUSR2},
     flag,
 };
-use std::{env, fs, path::PathBuf, process::ExitCode, thread, time::Duration};
+use std::{env, path::PathBuf, process::ExitCode, thread, time::Duration};
 use waytok_core::{desktop, model::Task, runner::Runner, vision::Detector};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -30,8 +30,10 @@ fn tasks() -> Result<Vec<Task>> {
             .ok_or("找不到配置目录")?;
         dir.join("io.github.purilin.waytok/tasks.json")
     };
-    let bytes = fs::read(&path).map_err(|e| format!("{} · {e}", path.display()))?;
-    Ok(serde_json::from_slice(&bytes)?)
+    if env::var_os("WAYTOK_TASKS").is_some() && !path.try_exists()? {
+        return Err(format!("找不到指定任务文件 {}", path.display()).into());
+    }
+    Ok(waytok_core::store::load(&path).map_err(|e| format!("{} · {e:#}", path.display()))?)
 }
 
 fn lookup(mut tasks: Vec<Task>, key: &str) -> Result<Task> {
@@ -48,7 +50,7 @@ fn lookup(mut tasks: Vec<Task>, key: &str) -> Result<Task> {
 
 fn run(t: Task) -> Result<()> {
     let r = Runner::default();
-    for signal in [SIGINT, SIGTERM, SIGUSR1] {
+    for signal in [SIGINT, SIGTERM, SIGUSR1, SIGUSR2] {
         flag::register(signal, r.cancel.clone())?;
     }
     eprintln!("{} · {} · Ctrl+C 停止", t.name, t.display);

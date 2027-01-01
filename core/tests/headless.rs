@@ -45,6 +45,20 @@ fn isolated_sessions() {
             edge: false,
         };
         let r = Runner::default();
+        let mut delayed = t.clone();
+        delayed.delay = 30000;
+        r.start(delayed).unwrap();
+        assert!(r.start(t.clone()).is_err());
+        assert!(Runner::default().start(t.clone()).is_err());
+        r.stop();
+        for _ in 0..100 {
+            if !r.status().running {
+                break;
+            }
+            sleep(Duration::from_millis(10));
+        }
+        assert_eq!(r.status().phase, "已停止");
+        assert_eq!(r.status().cycles, 0);
         r.start(t).unwrap();
         for _ in 0..200 {
             if !r.status().running {

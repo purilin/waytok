@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -eu
+unset WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK DISPLAY
 export XDG_RUNTIME_DIR="$(mktemp -d)"
 export WLR_BACKENDS=headless WLR_RENDERER=pixman WAYTOK_HEADLESS_TEST=yes
 trap 'kill $(jobs -p) 2>/dev/null || true' EXIT

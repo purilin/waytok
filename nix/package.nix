@@ -10,8 +10,6 @@
   importNpmLock,
   grim,
   wtype,
-  wayland-utils,
-  coreutils,
   onnxruntime,
   makeDesktopItem,
   copyDesktopItems,
@@ -60,8 +58,6 @@ rustPlatform.buildRustPackage {
         lib.makeBinPath [
           grim
           wtype
-          wayland-utils
-          coreutils
           bash
         ]
       }"

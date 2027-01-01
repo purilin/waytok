@@ -19,6 +19,7 @@ body, h2, h3, fieldset { margin:0 }
 aside, nav, .column, section, article, fieldset { display:flex; flex-direction:column }
 aside { padding:26px 16px 18px; gap:12px; min-height:0 }
 .brand { display:flex; align-items:center; gap:10px; padding:0 12px 12px; font-size:23px; font-weight:700; letter-spacing:-1px }
+.brand img { border-radius:11px }
 svg { width:19px; height:19px; flex-shrink:0; stroke-width:1.8 }
 button, input, select, textarea { font:inherit; color:inherit; border:0 }
 button, .line { display:flex; align-items:center; gap:9px; min-width:0 }
@@ -50,6 +51,8 @@ fieldset { min-width:0; border:0; padding:0; gap:18px }
 .session,.status { padding:10px 18px; border-radius:20px; color:var(--deep); background:var(--panel) }
 .status { width:100%; margin-bottom:14px; text-align:left; overflow-wrap:anywhere }
 .status span { flex-shrink:0 }
+.status small { display:block; color:inherit }
+.running-icon { color:var(--accent) }
 .status.live { background:var(--tonal) }
 .session select { width:auto; max-width:250px; margin:0 }
 .warning { color:var(--danger) }
@@ -87,6 +90,9 @@ dialog::backdrop { background:#0d1c17a6 }
 .shot img { display:block; max-width:100%; max-height:68vh }
 .pick { cursor:crosshair }
 .shot i { position:absolute; transform:translate(-50%,-50%); width:22px; height:22px; border-radius:50%; border:3px solid #ff4c34; box-shadow:0 0 0 2px white; pointer-events:none }
+.targets { margin-top:8px }
+.targets small { padding:4px 10px; background:var(--soft); border-radius:14px }
+.shot .target { display:grid; place-items:center; width:auto; min-width:16px; height:16px; border:0; box-shadow:none; background:#075d50; color:white; font:bold 11px system-ui }
 .notice { position:fixed; bottom:24px; left:50%; transform:translateX(-50%); background:var(--ink)!important; color:var(--bg); padding:12px 22px; border-radius:14px; z-index:3; overflow-wrap:anywhere }
 @media(max-width:1040px) {
   #app { grid-template-columns:185px minmax(0,1fr) }
@@ -102,3 +108,5 @@ dialog::backdrop { background:#0d1c17a6 }
   section { padding:16px }
   .choices button { font-size:13px; padding:0 9px }
 }
+.shot.cropping { overflow:hidden; touch-action:none; user-select:none }
+.shot .selection { position:absolute; pointer-events:none; outline:2px solid white; box-shadow:0 0 0 100vmax #081c1aa6 }

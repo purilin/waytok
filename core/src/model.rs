@@ -53,6 +53,10 @@ pub enum Button {
     Double,
     Move,
 }
+pub(crate) fn valid_display(s: &str) -> bool {
+    s.starts_with("wayland-") && !s.contains('/') && !s.ends_with(".lock")
+}
+
 pub fn rgb(hex: &str) -> Result<[u8; 3]> {
     ensure!(
         hex.len() == 7 && hex.starts_with('#') && hex.is_ascii(),
@@ -72,7 +76,7 @@ pub fn key_args(chord: &str) -> Result<Vec<String>> {
         "请使用键名，例如 Return 或 ctrl+c"
     );
     let mut args = vec![];
-    for m in parts {
+    for m in &parts {
         let m = m.to_ascii_lowercase();
         ensure!(
             matches!(m.as_str(), "ctrl" | "alt" | "shift" | "logo"),
@@ -81,7 +85,34 @@ pub fn key_args(chord: &str) -> Result<Vec<String>> {
         args.extend(["-M".to_string(), m]);
     }
     args.extend(["-k".to_string(), key.into()]);
+    for m in parts.iter().rev() {
+        args.extend(["-m".to_string(), m.to_ascii_lowercase()]);
+    }
     Ok(args)
+}
+impl Trigger {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Point { .. } => (),
+            Self::Color { hex, .. } => {
+                rgb(hex)?;
+            }
+            Self::Template { path, .. } => ensure!(!path.trim().is_empty(), "请选择模板图片"),
+            Self::Yolo {
+                path,
+                confidence,
+                size,
+                ..
+            } => {
+                ensure!(!path.trim().is_empty(), "请选择 ONNX 模型");
+                ensure!(
+                    (1..=100).contains(confidence) && (160..=1536).contains(size),
+                    "请检查模型输入大小和置信度"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 impl Task {
     pub fn validate(&self) -> Result<()> {
@@ -93,6 +124,8 @@ impl Task {
             (100..=3600000).contains(&self.interval) && self.delay <= 3600000,
             "检查间隔应为 100–3600000 ms，启动等待最长一小时"
         );
+        ensure!(valid_display(&self.display), "请选择有效的 Wayland 会话");
+        self.trigger.validate()?;
         ensure!(!self.actions.is_empty(), "请添加动作");
         for a in &self.actions {
             match a {

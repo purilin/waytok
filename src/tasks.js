@@ -27,8 +27,28 @@ export function newTask(display, name = '新建任务') {
   }
 }
 
-export function pixel(event, frame) {
+function locate(event, frame, edge) {
   const rect = event.currentTarget.getBoundingClientRect()
-  const map = (n, start, length, size) => Math.min(size - 1, Math.max(0, Math.floor((n - start) * size / length)))
+  const map = (n, start, length, size) => {
+    const position = (n - start) * size / length
+    return Math.max(0, edge ? Math.min(size, Math.round(position)) : Math.min(size - 1, Math.floor(position)))
+  }
   return { x: map(event.clientX, rect.left, rect.width, frame.width), y: map(event.clientY, rect.top, rect.height, frame.height) }
+}
+
+export function pixel(event, frame) {
+  return locate(event, frame, false)
+}
+
+// A crop ends at a pixel boundary, including the edge after the last pixel.
+export function cropEdge(event, frame) {
+  return locate(event, frame, true)
+}
+
+export function cropBox(a, b) {
+  if (a.x === b.x || a.y === b.y) return null
+  return {
+    x: Math.min(a.x,b.x), y: Math.min(a.y,b.y),
+    width: Math.abs(a.x-b.x), height: Math.abs(a.y-b.y)
+  }
 }

@@ -32,7 +32,7 @@ function move(i, change) {
           <option value="left">左键单击</option><option value="double">左键双击</option>
           <option value="right">右键单击</option><option value="middle">中键单击</option><option value="move">仅移动</option>
         </select>
-        <details :open="!!(a.dx || a.dy)">
+        <details @vue:mounted="({ el }) => { el.open = !!(a.dx || a.dy) }">
           <summary>相对命中点偏移</summary>
           <div class="row">
             <label>向右 px<input type="number" required v-model="a.dx"></label>

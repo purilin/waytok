@@ -15,7 +15,7 @@
     "security": {
       "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost",
       "capabilities": [
-        { "identifier": "main", "windows": ["main"], "permissions": ["core:default", "dialog:allow-open"] }
+        { "identifier": "main", "windows": ["main"], "permissions": ["core:default", "core:window:allow-destroy", "dialog:allow-open"] }
       ]
     }
   },

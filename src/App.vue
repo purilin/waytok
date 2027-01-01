@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { Plus, Monitor, RefreshCw, Copy, Trash2, Play, Square, Check, Activity, X, Layers, Clock3, Save } from 'lucide-vue-next'
 import { newTask, triggers } from './tasks'
 import Condition from './Condition.vue'
@@ -14,16 +15,19 @@ const saved = computed(()=>list.value.find(t=>t.id===task.value.id))
 const baseline = ref('')
 const dirty = computed(()=>JSON.stringify(task.value)!==baseline.value)
 const inspecting = ref(false)
-const locked = computed(()=>!ready.value||pending.value||inspecting.value||state.value.running)
+const locked = computed(()=>!ready.value||pending.value||inspecting.value)
+const started = ref(null)
+const editingRun = computed(()=>state.value.running && started.value?.id===task.value.id)
+// If the webview was reloaded mid-run, the status name alone cannot identify a task.
+const cannotDelete = computed(()=>!saved.value || editingRun.value || (state.value.running && !started.value))
 const unavailable = computed(()=>{
   const d = selected.value
   if (!d?.online) return '会话不可用，请刷新或选择其他会话'
   if (!d.mouse && task.value.actions.some(a=>a.kind==='mouse')) return '会话未公布虚拟鼠标协议'
   if (!d.keyboard && task.value.actions.some(a=>['key','text'].includes(a.kind))) return '会话未公布虚拟键盘协议'
-  if (!d.capture) return '未发现截图协议，请先试检测'
   return ''
 })
-let timer, notification
+let timer, notification, unlistenClose
 function tell(msg) {
   notice.value=String(msg)
   clearTimeout(notification)
@@ -57,6 +61,7 @@ function duplicate() {
   tell('已复制为草稿')
 }
 async function remove() {
+  if(cannotDelete.value) return
   if(!await ask('删除「'+saved.value.name+'」和未保存的修改？')) return
   await guard(async()=>{
     const items=list.value.filter(t=>t.id!==task.value.id)
@@ -72,9 +77,10 @@ async function guard(fn) {
   finally { pending.value=false }
 }
 async function commit(run) {
+  if(run && state.value.running) return
   if(!editor.value.reportValidity()) return
   if(!task.value.name.trim() || !task.value.actions.length) return tell('需要任务名称和至少一个动作')
-  if (run && unavailable.value && selected.value?.online && selected.value?.capture) {
+  if (run && unavailable.value) {
     return tell(unavailable.value + '，请更换会话或移除对应动作')
   }
   if(run && task.value.actions.some(a=>a.kind==='command') && !await ask('将以当前用户执行任务中的 Shell 命令，确认已检查内容？')) return
@@ -86,18 +92,36 @@ async function commit(run) {
     baseline.value=JSON.stringify(snapshot)
     if(run) {
       await invoke('start',{task:snapshot})
+      started.value={id:snapshot.id,display:snapshot.display}
+      state.value={running:true,name:snapshot.name,phase:'准备中',cycles:0,fired:0,logs:[]}
       await update()
-    } else tell('任务已保存')
+    } else tell(editingRun.value?'已保存，下次运行时生效':'任务已保存')
   })
 }
-async function update(){ state.value=await invoke('status') }
+let poll = 0
+async function update(){
+  const request = ++poll
+  const status = await invoke('status')
+  if(request===poll) state.value=status
+}
 async function stop(){
   try { await invoke('stop'); await update() } catch(err){ tell(err) }
 }
-function escape(e){ if(e.key==='Escape' && state.value.running) stop() }
+function escape(e){ if(e.key==='Escape' && state.value.running && !document.querySelector('dialog[open]')) stop() }
+async function closeWindow(event) {
+  if (pending.value || confirmBox.value.open) {
+    event.preventDefault()
+    return
+  }
+  if (ready.value && dirty.value) {
+    const message = state.value.running ? '停止任务并放弃尚未保存的修改？' : '放弃尚未保存的修改并退出？'
+    if (!await ask(message)) event.preventDefault()
+  }
+}
 onMounted(async()=>{
   window.addEventListener('keydown',escape)
   try {
+    unlistenClose=await getCurrentWindow().onCloseRequested(closeWindow)
     await refresh()
     list.value=await invoke('tasks')
     load(list.value[0])
@@ -107,6 +131,7 @@ onMounted(async()=>{
   } catch(err){ notice.value=String(err) }
 })
 onUnmounted(()=>{
+  unlistenClose?.()
   clearInterval(timer)
   clearTimeout(notification)
   window.removeEventListener('keydown',escape)
@@ -120,7 +145,8 @@ onUnmounted(()=>{
     <div class="caption">任务库 <span>{{list.length}}</span></div>
     <nav>
       <button v-for="item in list" :key="item.id" :class="{active:item.id===task.id}" :disabled="locked" @click="select(item)">
-        <Layers/><div><b>{{item.name}}</b><small>{{triggers[item.trigger.kind]}} · {{item.display}}</small></div>
+        <Activity v-if="state.running && started?.id===item.id" class="running-icon" aria-label="运行中"/>
+        <Layers v-else/><div><b>{{item.name}}</b><small>{{triggers[item.trigger.kind]}} · {{item.display}}</small></div>
       </button>
       <small v-if="!list.length" class="empty">保存后，任务会出现在这里。</small>
     </nav>
@@ -131,20 +157,24 @@ onUnmounted(()=>{
   <main>
     <header class="line">
       <div class="spacer">
-        <small>{{ saved?'编辑任务':'新任务' }} {{dirty?' · 未保存':''}}</small>
+        <small>{{ editingRun?'编辑下次运行的设置':saved?'编辑任务':'新任务' }} {{dirty?' · 未保存':''}}</small>
         <input class="title" form="editor" aria-label="任务名称" required maxlength="60" v-model="task.name" :disabled="locked">
       </div>
       <button class="icon" title="复制任务" :disabled="locked" @click="duplicate"><Copy/></button>
-      <button class="icon" title="删除任务" :disabled="locked||!saved" @click="remove"><Trash2/></button>
+      <button class="icon" title="删除任务" :disabled="locked||cannotDelete" @click="remove"><Trash2/></button>
       <button class="outline" :disabled="locked" @click="commit(false)"><Save/>保存</button>
-      <button v-if="state.running" class="danger" @click="stop"><Square/>停止</button>
-      <button v-else class="primary" :disabled="locked||!selected?.online" @click="commit(true)"><Play/>运行</button>
+      <button v-if="state.running" class="danger" :title="'停止「'+state.name+'」'" @click="stop"><Square/>停止</button>
+      <button v-else class="primary" :disabled="locked||!!unavailable" @click="commit(true)"><Play/>运行</button>
     </header>
     <button v-if="state.phase" class="status" :class="{live:state.running}" @click="logs.showModal()">
-      <Activity/>{{state.name}} · {{state.phase}}<div class="spacer"></div>
+      <Activity/>
+      <div class="spacer">
+        <small v-if="state.running">按启动时的设置运行{{started?' · '+started.display:''}}</small>
+        {{state.name}} · {{state.phase}}
+      </div>
       <span>检查 {{state.cycles}} · 执行 {{state.fired}}</span>
     </button>
-    <form id="editor" ref="editor" @submit.prevent >
+    <form id="editor" ref="editor" @submit.prevent @invalid.capture="$event.target.closest('details')?.setAttribute('open', '')">
       <fieldset :disabled="locked">
         <div class="session line wrap">
           <Monitor/><b>目标会话</b>
@@ -155,11 +185,14 @@ onUnmounted(()=>{
           <button type="button" class="icon" title="刷新会话" :disabled="refreshing" @click="refresh"><RefreshCw/></button>
           <span class="spacer"></span>
           <small v-if="unavailable" class="warning">{{unavailable}}</small>
+          <small v-else-if="!selected?.capture" class="warning">未发现截图协议，请先试检测</small>
           <small v-else class="line"><Check/>已连接</small>
         </div>
         <div class="grid">
           <div class="column">
-            <Condition :key="task.id" v-model="task.trigger" :display="task.display" @error="tell" @busy="inspecting=$event"/>
+            <Condition :key="task.id" v-model="task.trigger" :display="task.display" :actions="task.actions" @error="tell" @busy="inspecting=$event">
+              <button v-if="state.running" type="button" class="danger" :title="'停止「'+state.name+'」'" @click="stop"><Square/>停止运行</button>
+            </Condition>
             <section>
               <h2><Clock3/>运行节奏</h2>
               <div class="row">

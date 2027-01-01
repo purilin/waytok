@@ -1,9 +1,19 @@
-use std::{fs, path::PathBuf, time::Duration};
-use tauri::{Manager, State};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::PathBuf,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tauri::{
+    Manager, State,
+    ipc::{InvokeBody, Request},
+};
 use waytok_core::{
     desktop::{Display, displays},
     model::{Task, Trigger},
-    runner::{Preview, Runner, Status, preview},
+    runner::{MouseOffset, Preview, Runner, Status, preview_with_offsets},
+    vision::Detector,
 };
 
 type Reply<T> = Result<T, String>;
@@ -15,12 +25,67 @@ async fn sessions() -> Reply<Vec<Display>> {
         .map_err(|e| e.to_string())?
 }
 #[tauri::command]
-async fn inspect(display: String, trigger: Option<Trigger>) -> Reply<Preview> {
+async fn inspect(
+    display: String,
+    trigger: Option<Trigger>,
+    offsets: Option<Vec<MouseOffset>>,
+) -> Reply<Preview> {
     tauri::async_runtime::spawn_blocking(move || {
-        preview(&display, trigger).map_err(|e| format!("{e:#}"))
+        preview_with_offsets(&display, trigger, offsets.as_deref().unwrap_or_default())
+            .map_err(|e| format!("{e:#}"))
     })
     .await
     .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn save_template(app: tauri::AppHandle, request: Request<'_>) -> Reply<String> {
+    let InvokeBody::Raw(png) = request.body() else {
+        return Err("未收到模板图片".into());
+    };
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("templates");
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?;
+    write_template(dir, stamp.as_nanos(), png)
+}
+
+fn write_template(dir: PathBuf, stamp: u128, png: &[u8]) -> Reply<String> {
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") || png.len() > 64 * 1024 * 1024 {
+        return Err("请使用不超过 64 MiB 的 PNG 图片".into());
+    }
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("无法创建模板目录：{e}"))?;
+    let file = dir.join(format!("template-{stamp}.png"));
+    let path = file.to_str().ok_or("模板路径需要使用 UTF-8")?.to_owned();
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&file)
+        .map_err(|e| format!("无法新建模板：{e}"))?;
+    let result = (|| {
+        output
+            .write_all(png)
+            .map_err(|e| format!("写入模板失败：{e}"))?;
+        // Verify the exact file the detector will load before adopting its path.
+        Detector::new(&Trigger::Template {
+            path: path.clone(),
+            tolerance: 0,
+        })
+        .map_err(|e| format!("{e:#}"))?;
+        Ok(path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(file);
+    }
+    result
 }
 #[tauri::command]
 fn start(task: Task, runner: State<Runner>) -> Reply<()> {
@@ -50,13 +115,14 @@ fn save(app: tauri::AppHandle, expected: Vec<Task>, items: Vec<Task>) -> Reply<(
 }
 fn main() {
     let runner = Runner::default();
-    signal_hook::flag::register(signal_hook::consts::SIGUSR1, runner.cancel.clone())
+    // WebKitGTK reserves SIGUSR1 for JavaScriptCore garbage collection.
+    signal_hook::flag::register(signal_hook::consts::SIGUSR2, runner.cancel.clone())
         .expect("register stop signal");
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(runner)
         .on_window_event(|window, event| {
-            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
                 let runner = window.state::<Runner>();
                 runner.stop();
                 for _ in 0..20 {
@@ -68,8 +134,35 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            sessions, inspect, start, stop, status, tasks, save
+            sessions,
+            inspect,
+            save_template,
+            start,
+            stop,
+            status,
+            tasks,
+            save
         ])
         .run(tauri::generate_context!())
         .expect("Waytok 启动失败");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn crops_are_private_and_existing_files_are_preserved() {
+        let dir = std::env::temp_dir().join(format!("waytok-templates-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let png = include_bytes!("../icons/icon.png");
+        let path = write_template(dir.clone(), 1, png).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        assert!(write_template(dir.clone(), 1, &png[..16]).is_err());
+        assert_eq!(fs::read(&path).unwrap(), png);
+        assert!(write_template(dir.clone(), 2, &png[..16]).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
