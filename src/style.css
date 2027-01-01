@@ -97,3 +97,9 @@ dialog::backdrop { background:#0d1c17a6 }
   header.line { gap:4px }
   header button { padding:0 12px }
 }
+.choices button.chosen { color:var(--deep); background:var(--tonal) }
+@media(max-width:1160px) {
+  .grid { gap:12px }
+  section { padding:16px }
+  .choices button { font-size:13px; padding:0 9px }
+}

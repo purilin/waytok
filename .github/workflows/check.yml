@@ -13,9 +13,10 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 22
+      - run: npm ci && node --test src/tasks.test.js && npm run build
+      - run: node .github/ui-smoke.mjs
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev sway grim wtype wayland-utils
       - run: cargo test --locked --manifest-path core/Cargo.toml
       - run: bash .github/headless.sh
-      - run: npm ci && npm run build
-      - run: cargo build --locked --manifest-path src-tauri/Cargo.toml
+      - run: CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path src-tauri/Cargo.toml

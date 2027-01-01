@@ -13,13 +13,14 @@ const selected = computed(()=>screens.value.find(s=>s.name===task.value.display)
 const saved = computed(()=>list.value.find(t=>t.id===task.value.id))
 const baseline = ref('')
 const dirty = computed(()=>JSON.stringify(task.value)!==baseline.value)
-const locked = computed(()=>!ready.value||pending.value||state.value.running)
+const inspecting = ref(false)
+const locked = computed(()=>!ready.value||pending.value||inspecting.value||state.value.running)
 const unavailable = computed(()=>{
   const d = selected.value
   if (!d?.online) return '会话不可用，请刷新或选择其他会话'
-  if (!d.capture) return '未发现截图协议，请先试检测'
   if (!d.mouse && task.value.actions.some(a=>a.kind==='mouse')) return '会话未公布虚拟鼠标协议'
   if (!d.keyboard && task.value.actions.some(a=>['key','text'].includes(a.kind))) return '会话未公布虚拟键盘协议'
+  if (!d.capture) return '未发现截图协议，请先试检测'
   return ''
 })
 let timer, notification
@@ -36,7 +37,10 @@ function ask(msg) {
 }
 async function refresh() {
   refreshing.value=true
-  try { screens.value=await invoke('sessions') }
+  try {
+    screens.value=await invoke('sessions')
+    if (!task.value.display) task.value.display=screens.value[0]?.name||''
+  }
   catch(err){ tell(err) }
   finally { refreshing.value=false }
 }
@@ -70,6 +74,9 @@ async function guard(fn) {
 async function commit(run) {
   if(!editor.value.reportValidity()) return
   if(!task.value.name.trim() || !task.value.actions.length) return tell('需要任务名称和至少一个动作')
+  if (run && unavailable.value && selected.value?.online && selected.value?.capture) {
+    return tell(unavailable.value + '，请更换会话或移除对应动作')
+  }
   if(run && task.value.actions.some(a=>a.kind==='command') && !await ask('将以当前用户执行任务中的 Shell 命令，确认已检查内容？')) return
   await guard(async()=>{
     const snapshot=JSON.parse(JSON.stringify(task.value))
@@ -119,7 +126,7 @@ onUnmounted(()=>{
     </nav>
     <div class="spacer"></div>
     <button class="log" @click="logs.showModal()"><Activity/>运行记录</button>
-    <small class="hint">停止快捷键 · Esc</small>
+    <small class="hint">窗口内按 Esc 停止</small>
   </aside>
   <main>
     <header class="line">
@@ -152,12 +159,15 @@ onUnmounted(()=>{
         </div>
         <div class="grid">
           <div class="column">
-            <Condition :key="task.id" v-model="task.trigger" :display="task.display" @error="tell"/>
+            <Condition :key="task.id" v-model="task.trigger" :display="task.display" @error="tell" @busy="inspecting=$event"/>
             <section>
               <h2><Clock3/>运行节奏</h2>
               <div class="row">
                 <label>启动等待 (ms)<input type="number" required min="0" max="3600000" v-model="task.delay"></label>
                 <label>检查间隔 (ms)<input type="number" required min="100" max="3600000" v-model="task.interval"></label>
+              </div>
+              <div class="choices">
+                <button type="button" v-for="ms in [250,1000,5000]" :key="ms" :class="{chosen:task.interval===ms}" @click="task.interval=ms">每 {{ms/1000}} 秒</button>
               </div>
               <div class="row align">
                 <label>执行次数<input type="number" required min="0" max="4294967295" v-model="task.count"></label>

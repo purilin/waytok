@@ -6,8 +6,9 @@ import { Crosshair, Pipette, Image, ScanFace, ScanSearch, FolderOpen, X } from '
 import { trigger, triggers, pixel } from './tasks'
 const t = defineModel({ required: true })
 const props = defineProps({ display: String })
-const emit = defineEmits(['error'])
+const emit = defineEmits(['error','busy'])
 const icons = { point: Crosshair, color: Pipette, template: Image, yolo: ScanFace }
+const waitForSwitch = ref(false), countdown = ref(0)
 const frame = ref(null), modal = ref(null), busy = ref(false), picking = ref(false)
 async function browse() {
   const model = t.value.kind === 'yolo'
@@ -18,13 +19,19 @@ async function browse() {
 }
 async function inspect(pick) {
   busy.value = true
+  emit('busy',true)
   picking.value = pick
   try {
+    if (waitForSwitch.value) {
+      for (countdown.value = 3; countdown.value > 0; countdown.value--) {
+        await new Promise(resolve => setTimeout(resolve,1000))
+      }
+    }
     frame.value = await invoke('inspect', { display: props.display, trigger: pick ? null : t.value })
     await nextTick()
     modal.value.showModal()
   } catch (err) { emit('error', err) }
-  finally { busy.value = false }
+  finally { busy.value = false; emit('busy',false) }
 }
 function choose(e) {
   if (!picking.value) return
@@ -76,7 +83,8 @@ function choose(e) {
       </button>
       <button type="button" class="outline" @click="inspect(false)" :disabled="busy||!display"><ScanSearch/>{{busy?'读取中…':'试检测'}}</button>
     </div>
-    <small>仅截取当前画面，不执行动作。请先露出目标窗口。</small>
+    <label class="line"><input type="checkbox" v-model="waitForSwitch">留 3 秒切换窗口再截图</label>
+    <small>{{countdown ? countdown+' 秒后截图，请切换到目标窗口' : '仅截取画面，不执行动作。'}}</small>
     <dialog ref="modal" @close="frame=null">
       <template v-if="frame">
         <div class="line">
