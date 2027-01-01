@@ -6,17 +6,13 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
       - uses: dtolnay/rust-toolchain@stable
-      - name: Resolve public dependencies for Nix packaging
-        run: |
-          npm install --ignore-scripts --package-lock-only
-          cargo generate-lockfile --manifest-path src-tauri/Cargo.toml
-          echo BEGIN_NPM
-          gzip -c package-lock.json | base64
-          echo BEGIN_CARGO
-          gzip -c src-tauri/Cargo.lock | base64
-          echo END_LOCKS
+      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev sway grim wtype wayland-utils
+      - run: cargo test --locked --manifest-path core/Cargo.toml
+      - run: bash .github/headless.sh
+      - run: npm ci && npm run build
+      - run: cargo build --locked --manifest-path src-tauri/Cargo.toml
