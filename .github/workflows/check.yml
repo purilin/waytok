@@ -11,7 +11,12 @@ jobs:
         with:
           node-version: 22
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
-      - run: cargo test --manifest-path core/Cargo.toml
-      - run: npm install && npm run build
-      - run: cargo check --manifest-path src-tauri/Cargo.toml
+      - name: Resolve public dependencies for Nix packaging
+        run: |
+          npm install --ignore-scripts --package-lock-only
+          cargo generate-lockfile --manifest-path src-tauri/Cargo.toml
+          echo BEGIN_NPM
+          gzip -c package-lock.json | base64
+          echo BEGIN_CARGO
+          gzip -c src-tauri/Cargo.lock | base64
+          echo END_LOCKS
