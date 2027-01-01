@@ -19,7 +19,6 @@ body, h2, h3, fieldset { margin:0 }
 aside, nav, .column, section, article, fieldset { display:flex; flex-direction:column }
 aside { padding:26px 16px 18px; gap:12px; min-height:0 }
 .brand { display:flex; align-items:center; gap:10px; padding:0 12px 12px; font-size:23px; font-weight:700; letter-spacing:-1px }
-.brand svg { width:33px; height:33px; color:var(--accent); stroke-width:3 }
 svg { width:19px; height:19px; flex-shrink:0; stroke-width:1.8 }
 button, input, select, textarea { font:inherit; color:inherit; border:0 }
 button, .line { display:flex; align-items:center; gap:9px; min-width:0 }

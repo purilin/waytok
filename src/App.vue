@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
-import { Disc, Plus, Monitor, RefreshCw, Copy, Trash2, Play, Square, Check, Activity, X, Layers, Clock3, Save } from 'lucide-vue-next'
+import { Plus, Monitor, RefreshCw, Copy, Trash2, Play, Square, Check, Activity, X, Layers, Clock3, Save } from 'lucide-vue-next'
 import { newTask, triggers } from './tasks'
 import Condition from './Condition.vue'
 import Actions from './Actions.vue'
@@ -115,7 +115,7 @@ onUnmounted(()=>{
 
 <template>
   <aside>
-    <div class="brand"><Disc/>Waytok</div>
+    <div class="brand"><img width="36" height="36" alt="" src="../src-tauri/icons/icon.png">Waytok</div>
     <button class="new" :disabled="locked" @click="select()"><Plus/>新建任务</button>
     <div class="caption">任务库 <span>{{list.length}}</span></div>
     <nav>

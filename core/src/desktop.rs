@@ -267,6 +267,24 @@ pub fn perform(
         }
     }
 }
+/// Save one frame without replacing an existing file.
+pub fn save_frame(display: &str, path: &str) -> Result<()> {
+    use std::{
+        io::{BufWriter, Write},
+        os::unix::fs::OpenOptionsExt,
+    };
+    let img = capture(display)?;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    let mut out = BufWriter::new(file);
+    img.write_to(&mut out, image::ImageFormat::Png)?;
+    out.flush()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3769,7 +3769,6 @@ dependencies = [
 name = "waytok"
 version = "0.1.0"
 dependencies = [
- "png",
  "serde_json",
  "signal-hook",
  "tauri",
@@ -3791,6 +3790,7 @@ dependencies = [
  "ort-sys",
  "serde",
  "serde_json",
+ "signal-hook",
  "wayland-client",
  "wayland-protocols-wlr",
 ]

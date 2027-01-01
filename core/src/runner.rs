@@ -46,6 +46,7 @@ pub fn preview(display: &str, trigger: Option<Trigger>) -> Result<Preview> {
 #[derive(Clone, Default, Serialize)]
 pub struct Status {
     pub running: bool,
+    pub failed: bool,
     pub name: String,
     pub phase: String,
     pub cycles: u64,
@@ -89,7 +90,9 @@ impl Runner {
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runner.execute(task)));
             let mut s = runner.state.lock().unwrap();
-            let message = if runner.cancel.load(Ordering::Acquire) {
+            let stopped = runner.cancel.load(Ordering::Acquire);
+            s.failed = !stopped && !matches!(&result, Ok(Ok(())));
+            let message = if stopped {
                 "已停止".into()
             } else {
                 match result {

@@ -68,7 +68,7 @@ rustPlatform.buildRustPackage {
     )
   '';
   postInstall = ''
-    install -Dm644 src-tauri/icons/icon.png "$out/share/icons/hicolor/128x128/apps/waytok.png"
+    install -Dm644 src-tauri/icons/icon.png "$out/share/icons/hicolor/256x256/apps/waytok.png"
   '';
   desktopItems = [
     (makeDesktopItem {

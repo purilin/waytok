@@ -13,3 +13,5 @@ jobs:
       - uses: cachix/install-nix-action@v31
       - run: nix build -L --no-write-lock-file
       - run: test -x result/bin/waytok
+      - run: result/bin/waytok-cli --help
+      - run: test -s result/share/applications/waytok.desktop && test -s result/share/icons/hicolor/256x256/apps/waytok.png

@@ -16,3 +16,12 @@ for width in 800 1024; do
   done
 done
 cargo test --locked --manifest-path core/Cargo.toml --test headless -- --ignored
+export WAYTOK_TASKS="$XDG_RUNTIME_DIR/tasks.json"
+cat > "$WAYTOK_TASKS" <<'TASK'
+[{"id":"demo","name":"demo","display":"wayland-9","trigger":{"kind":"point","x":12,"y":34},"actions":[{"kind":"wait","ms":10}],"interval":100,"delay":0,"count":1,"edge":false}]
+TASK
+display="$(find "$XDG_RUNTIME_DIR" -name 'wayland-*' -type s -printf '%f\n' | sort | head -1)"
+core/target/debug/waytok-cli check demo "$display" | grep '"x":12'
+core/target/debug/waytok-cli capture "$display" "$XDG_RUNTIME_DIR/frame.png"
+test -s "$XDG_RUNTIME_DIR/frame.png"
+core/target/debug/waytok-cli once demo "$display"
