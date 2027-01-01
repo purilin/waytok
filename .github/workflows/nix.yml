@@ -1,0 +1,15 @@
+name: Nix package
+on:
+  workflow_dispatch:
+  push:
+    paths: ['flake.*', 'nix/**', '.github/workflows/nix.yml']
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: cachix/install-nix-action@v31
+      - run: nix build -L --no-write-lock-file
+      - run: test -x result/bin/waytok

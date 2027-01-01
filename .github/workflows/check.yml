@@ -1,5 +1,8 @@
 name: Linux
-on: [push, pull_request]
+on:
+  push:
+    paths-ignore: ["**.md", "nix/**", "flake.*", ".github/workflows/nix.yml"]
+  pull_request:
 permissions:
   contents: read
 jobs:
